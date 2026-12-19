@@ -6,6 +6,7 @@ from io import StringIO
 from runtime.events.event_bus import Event
 from runtime.context.context_models import RequestContext, UserContext
 from foundation.core.query_types import AbstractQuery
+from capabilities.storage import EXPORT_STORAGE_ROOT, tenant_storage_dir
 
 class MigrationWorker:
     def __init__(self, db_manager, schema_engine, action_pipeline=None, query_pipeline=None):
@@ -108,8 +109,7 @@ class MigrationWorker:
             system_context = self._build_system_context(tenant_id, user_id)
             all_objects = await self.schema_engine.repository.list_schemas()
 
-            export_dir = "./storage/exports"
-            os.makedirs(export_dir, exist_ok=True)
+            export_dir = tenant_storage_dir(EXPORT_STORAGE_ROOT, tenant_id)
             zip_filename = os.path.join(export_dir, f"export_{tenant_id}_{job_id}.zip")
 
             with zipfile.ZipFile(zip_filename, 'w', zipfile.ZIP_DEFLATED) as zipf:

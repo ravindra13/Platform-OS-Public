@@ -61,8 +61,8 @@ class DatabaseAdapter(ABC):
 
     # --- Record-Level Security (Sharing & Ownership) ---
     @abstractmethod
-    async def get_record_owner(self, record_id: str) -> Optional[str]:
-        """Returns the user_id of the record owner."""
+    async def get_record_owner(self, record_id: str, object_name: Optional[str] = None) -> Optional[str]:
+        """Returns the user_id of the record owner (within the active tenant)."""
         pass
 
     @abstractmethod

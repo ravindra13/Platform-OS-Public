@@ -94,7 +94,7 @@ class SecurityPolicyCore:
             return True
 
         # Fetch the owner ID (This is a string, not a dictionary!)
-        owner_id = await self.repo.get_record_owner(record_id)
+        owner_id = await self.repo.get_record_owner(record_id, object_name)
 
         # # 1. EVALUATE TRANSFER RIGHTS (Ownership Guardrail)
         if required_access == 'TRANSFER':

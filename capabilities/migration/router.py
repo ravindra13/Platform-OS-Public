@@ -5,6 +5,7 @@ from fastapi.responses import Response, FileResponse
 from typing import Optional
 from runtime.context.context_models import RequestContext
 from api.dependencies import get_request_context, services
+from capabilities.storage import EXPORT_STORAGE_ROOT, tenant_storage_dir, resolve_within
 
 router = APIRouter(prefix="/api/v1/migration", tags=["Data Migration"])
 
@@ -102,8 +103,17 @@ async def download_export(
             
         payload = status_record.get("Payload", {})
         file_path = payload.get("file_path")
-        
-        if not file_path or not os.path.exists(file_path):
+
+        # The path comes from a job record, which is tenant-writable data: only ever serve
+        # files that live inside THIS tenant's export directory.
+        try:
+            file_path = resolve_within(
+                tenant_storage_dir(EXPORT_STORAGE_ROOT, context.user.tenant_id), file_path
+            )
+        except PermissionError:
+            raise HTTPException(status_code=404, detail="Export file not found on server.")
+
+        if not os.path.exists(file_path):
             raise HTTPException(status_code=404, detail="Export file not found on server.")
             
         return FileResponse(

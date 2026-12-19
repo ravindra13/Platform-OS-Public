@@ -15,8 +15,8 @@ class SecurityRepository:
     async def save_user(self, user: User) -> None:
         await self._db.save_user(user)
 
-    async def get_user(self, user_id: str) -> Optional[User]:
-        return await self._db.get_user(user_id)
+    async def get_user(self, user_id: str, tenant_id: Optional[str] = None) -> Optional[User]:
+        return await self._db.get_user(user_id, tenant_id)
 
     async def save_profile(self, profile: Profile) -> None:
         await self._db.save_profile(profile)
@@ -33,8 +33,8 @@ class SecurityRepository:
         # Note: Ensure your DatabaseAdapter interface includes this method signature!
         return await self._db.get_shared_record_ids(user_id)
 
-    async def get_record_owner(self, record_id: str) -> Optional[str]:
-        return await self._db.get_record_owner(record_id)
+    async def get_record_owner(self, record_id: str, object_name: Optional[str] = None) -> Optional[str]:
+        return await self._db.get_record_owner(record_id, object_name)
 
     async def get_record_shares(self, record_id: str) -> List[RecordShare]:
         return await self._db.get_record_shares(record_id)

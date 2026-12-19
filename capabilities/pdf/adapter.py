@@ -11,19 +11,22 @@ if sys.platform == "win32":
         
 from weasyprint import HTML
 
+from capabilities.storage import PDF_STORAGE_ROOT, tenant_storage_dir
+
 class PdfAdapter:
     """Isolates third-party HTML-to-PDF logic and file storage from the core engine."""
-    def __init__(self, storage_path: str = "/tmp/flow_engine_storage"):
+    def __init__(self, storage_path: str = PDF_STORAGE_ROOT):
         self.storage_path = storage_path
         os.makedirs(self.storage_path, exist_ok=True)
 
-    async def generate_and_save(self, html_content: str, file_id: str) -> str:
-        """Converts HTML to PDF and saves it, returning the file path/URL."""
+    async def generate_and_save(self, html_content: str, file_id: str, tenant_id: str) -> str:
+        """Converts HTML to PDF and saves it under the tenant's own directory, returning the file path."""
         try:
+            tenant_dir = tenant_storage_dir(self.storage_path, tenant_id)
             # WeasyPrint's write_pdf is synchronous; run it in a thread to prevent blocking
             pdf_bytes = await asyncio.to_thread(HTML(string=html_content).write_pdf)
             
-            file_path = os.path.join(self.storage_path, f"{file_id}.pdf")
+            file_path = os.path.join(tenant_dir, f"{file_id}.pdf")
             
             with open(file_path, "wb") as f:
                 f.write(pdf_bytes)

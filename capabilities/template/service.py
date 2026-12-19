@@ -1,11 +1,15 @@
 from typing import Dict, Any
-from jinja2 import Template
+from jinja2.sandbox import SandboxedEnvironment
 from runtime.actionpipeline.database_transaction import DatabaseTransactionManager
 from foundation.core.query_types import AbstractQuery, QueryFilter
 
 class TemplateCapabilityService:
     def __init__(self, db_manager: DatabaseTransactionManager):
         self.db_manager = db_manager
+        # Template text is authored by tenant admins and rendered inside the shared server
+        # process. A plain jinja2.Template would let it reach Python internals (and with that
+        # every other tenant's data), so render in a sandbox.
+        self._jinja = SandboxedEnvironment()
 
     async def render_template(
         self, 
@@ -56,12 +60,12 @@ class TemplateCapabilityService:
         # 3. Render strings safely using Jinja2
         rendered_subject = ""
         if template_data.get("Subject"):
-            jinja_subject = Template(template_data["Subject"])
+            jinja_subject = self._jinja.from_string(template_data["Subject"])
             rendered_subject = jinja_subject.render(merge_context)
 
         rendered_body = ""
         if template_data.get("Body"):
-            jinja_body = Template(template_data["Body"])
+            jinja_body = self._jinja.from_string(template_data["Body"])
             rendered_body = jinja_body.render(merge_context)
 
         return {

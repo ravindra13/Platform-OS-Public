@@ -27,6 +27,10 @@ class MetadataRepository:
             return await self._db.get_all_schemas()
         return []
 
+    async def get_all_schemas_across_tenants(self):
+        """PLATFORM-LEVEL (start-up only): every (tenant_id, schema) pair."""
+        return await self._db.get_all_schemas_across_tenants()
+
     async def delete_schema(self, object_name: str) -> None:
         """Delegates physical schema wiping to the database adapter."""
         if hasattr(self._db, 'delete_schema'):

@@ -61,26 +61,10 @@ async def lifespan(app: FastAPI):
     # 2. Trigger capability background workers and event subscriptions
     await services.registry.initialize_all(services)
 
-    # ---> NEW: Register capability-owned schemas dynamically <---
-    capability_schemas = services.registry.get_all_schemas()
-    for obj_name, schema_definition in capability_schemas.items():
-        # Check if it already exists to avoid overwriting user customizations
-        existing = await services.schema_engine.get_object_blueprint(obj_name)
-        if not existing:
-            print(f"[Registry] Seeding capability schema: {obj_name}")
-            # Create the object using your native engine
-            await services.schema_engine.create_object(
-                object_name=obj_name, 
-                label=schema_definition.label, 
-                enable_rls=getattr(schema_definition, 'enable_rls', True), 
-                has_owner=getattr(schema_definition, 'has_owner', True)
-            )
-            # Add all the fields defined in the capability schema
-            for field_def in schema_definition.fields.values():
-                if field_def.field_name not in ['Id', 'OwnerId', 'TenantId']: # Skip auto-injected system fields
-                    await services.schema_engine.add_field(obj_name, field_def)
+    # Capability-owned schemas are tenant-owned metadata: they are registered per tenant
+    # by scripts.provisioning.provision_tenant_metadata(), called from the seeder below.
 
-    # 3. Seed Default Application Metadata (Roles, Users, etc)
+    # 3. Onboard tenants, provision their metadata and seed default roles/users
     await seed_initial_metadata(services)
 
     yield  # Application runs here

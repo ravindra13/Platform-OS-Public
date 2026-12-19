@@ -6,6 +6,7 @@
 
 
 from fastapi import HTTPException, Depends
+from foundation.tenancy import TenantContextError, validate_tenant_id, set_current_tenant
 from runtime.context.context_models import UserContext
 from runtime.context.context_hydrator import ContextHydrator
 # --> NEW IMPORT: Bring in the Capability Registry
@@ -76,20 +77,38 @@ services = ServiceContainer()
 
 
 class ERPContextHydrator(ContextHydrator):
-    def __init__(self, security_repo):
+    def __init__(self, security_repo, sovereignty_router=None):
         super().__init__(security_repo=security_repo)
-        
+        self.sovereignty_router = sovereignty_router
+
     async def hydrate(self, tenant_id: str, user_id: str) -> UserContext:
-        user = await self.security_repo.get_user(user_id)
+        # 1. The tenant header is client-supplied: validate its shape and make sure the
+        #    tenant is registered and not suspended, for EVERY endpoint (reads included).
+        try:
+            validate_tenant_id(tenant_id)
+        except TenantContextError:
+            raise HTTPException(status_code=400, detail="Invalid tenant id.")
+        if self.sovereignty_router is not None:
+            try:
+                self.sovereignty_router.assert_active(tenant_id)
+            except PermissionError as err:
+                raise HTTPException(status_code=403, detail=str(err))
+
+        # 2. Activate the tenant scope for the remainder of this request. Identity,
+        #    profile, schema, counter and share lookups are all keyed by it, so
+        #    the user below can only resolve inside their own tenant.
+        set_current_tenant(tenant_id)
+
+        user = await self.security_repo.get_user(user_id, tenant_id)
         if not user:
             raise HTTPException(status_code=401, detail=f"User '{user_id}' not found.")
         profile = await self.security_repo.get_profile(user.profile_id)
         if not profile:
             raise HTTPException(status_code=401, detail=f"Profile '{user.profile_id}' not found.")
 
-        if user.tenant_id != tenant_id:
+        if user.tenant_id != tenant_id:  # defence in depth; the lookup above is already tenant-keyed
             raise HTTPException(status_code=403, detail="User does not belong to this tenant.")
-        
+
         return UserContext(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -121,7 +140,7 @@ async def initialize_core_services(dsn: str) -> None:
     services.sovereignty_router = SovereigntyRouter()
     
     # # 3. Wire Runtime Context
-    hydrator = ERPContextHydrator(security_repo=services.sec_repo)
+    hydrator = ERPContextHydrator(security_repo=services.sec_repo, sovereignty_router=services.sovereignty_router)
     services.req_manager = RequestAndContextManager(hydrator=hydrator)
     services.db_manager = DatabaseTransactionManager(
         ledger_store=services.ledger_store,

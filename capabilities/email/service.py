@@ -5,6 +5,7 @@ from typing import Dict, Any
 from runtime.actionpipeline.database_transaction import DatabaseTransactionManager
 from runtime.events.event_bus import EventBus, Event
 from .adapter import EmailAdapter
+from capabilities.storage import PDF_STORAGE_ROOT, tenant_storage_dir, resolve_within
 from api.dependencies import services 
 
 from dotenv import load_dotenv
@@ -36,6 +37,12 @@ class EmailCapabilityService:
 
         if not template_id:
             raise ValueError("Email template code/ID is missing.")
+
+        # Fail early (visibly, inside the flow) if the attachment is not one of this tenant's files.
+        if attachment_path:
+            attachment_path = resolve_within(
+                tenant_storage_dir(PDF_STORAGE_ROOT, context.user.tenant_id), attachment_path
+            )
 
         rendered_content = await services.template_service.render_template(
             template_code=template_id,
@@ -73,7 +80,7 @@ class EmailCapabilityService:
 
         # <-- PASS ATTACHMENT TO ADAPTER -->
         success = await self.adapter.send_transactional_email(
-            recipient, subject, body, attachment_path
+            recipient, subject, body, attachment_path, tenant_id=event.tenant_id
         )
 
         if success:

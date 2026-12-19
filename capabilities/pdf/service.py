@@ -50,7 +50,7 @@ class PdfCapabilityService:
 
         # ROUTE 2: Synchronous (Await directly and return path)
         file_id = f"PDF-{uuid.uuid4().hex[:8].upper()}"
-        file_path = await self.adapter.generate_and_save(rendered_content["body"], file_id)
+        file_path = await self.adapter.generate_and_save(rendered_content["body"], file_id, context.user.tenant_id)
 
         if file_path:
             log_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
@@ -80,7 +80,7 @@ class PdfCapabilityService:
         print(f"[PdfService] Background PDF generation started for {parent_id}")
 
         file_id = f"PDF-{uuid.uuid4().hex[:8].upper()}"
-        file_path = await self.adapter.generate_and_save(html_body, file_id)
+        file_path = await self.adapter.generate_and_save(html_body, file_id, event.tenant_id)
 
         if file_path:
             log_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"

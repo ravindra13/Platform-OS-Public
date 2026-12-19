@@ -1,6 +1,7 @@
 import asyncio
 from typing import Callable, Dict, List, Any
 from dataclasses import dataclass
+from foundation.tenancy import tenant_scope
 
 @dataclass
 class Event:
@@ -49,9 +50,12 @@ class EventBus:
     async def _safe_execute(self, handler: EventHandler, event: Event) -> None:
         """Executes event handlers safely without crashing the engine process."""
         try:
-            if asyncio.iscoroutinefunction(handler):
-                await handler(event)
-            else:
-                handler(event)
+            # Handlers run as background tasks: pin them to the tenant the event belongs to,
+            # whatever tenant scope the publishing request happened to have.
+            with tenant_scope(event.tenant_id):
+                if asyncio.iscoroutinefunction(handler):
+                    await handler(event)
+                else:
+                    handler(event)
         except Exception as e:
             print(f"[EventBus Error] Exception handling '{event.topic}' on '{event.object_name}': {e}")

@@ -51,6 +51,14 @@ class SovereigntyRouter:
             self._routing_table[tenant_id].is_active = False
             print(f"[Sovereignty Router] Deactivated routing for Tenant '{tenant_id}'")
 
+    def assert_active(self, tenant_id: str) -> None:
+        """Raises PermissionError unless the tenant is registered and not suspended."""
+        self._get_active_config(tenant_id)
+
+    def list_tenant_ids(self) -> list:
+        """All registered tenant ids (active or not). Platform-level use only."""
+        return list(self._routing_table.keys())
+
     def _get_active_config(self, tenant_id: str) -> TenantRoutingConfig:
         config = self._routing_table.get(tenant_id)
         if not config:

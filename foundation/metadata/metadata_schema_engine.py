@@ -13,16 +13,10 @@ class MetadataSchemaEngine:
 
     async def bootstrap_relationships(self) -> None:
         """
-        Scans all saved object blueprints at startup and maps their
-        REFERENCE fields into the in-memory relationship graph.
+        Scans every tenant's saved object blueprints at startup and maps their
+        REFERENCE fields into that tenant's in-memory relationship graph.
         """
-        all_objects = await self.repository.list_schemas()
-
-        for obj_name in all_objects:
-            schema = await self.repository.get_schema(obj_name)
-            if not schema:
-                continue
-
+        for tenant_id, schema in await self.repository.get_all_schemas_across_tenants():
             for field_name, field_def in schema.fields.items():
                 if field_def.data_type == FieldType.REFERENCE and field_def.config:
                     # Safely extract target_object and deletion_behavior
@@ -36,10 +30,11 @@ class MetadataSchemaEngine:
 
                     if target_obj:
                         self.graph_mapper.register_relationship(
-                            child_object=obj_name,
+                            child_object=schema.object_name,
                             child_field=field_name,
                             target_object=target_obj,
-                            behavior=behavior
+                            behavior=behavior,
+                            tenant_id=tenant_id
                         )
 
         print("[Schema Engine] Relationship Graph Bootstrapped.")

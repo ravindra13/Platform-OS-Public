@@ -1,38 +1,43 @@
 import json
 from typing import Any, Dict, List, Optional
-from foundation.storage.sql_compiler import PostgresJsonbCompiler
+from foundation.storage.sql_compiler import PostgresJsonbCompiler, ParamBag, build_predicate
 from foundation.core.query_types import AbstractQuery
 from foundation.core.temporal_types import LedgerEntry
+from foundation.tenancy import require_tenant
 
 class PostgresRecordsMixin:
     """Mixin handling CRUD operations and queries for ERP records."""
 
     # --- SEQUENCE GENERATOR ---
 
-    async def get_next_sequence(self, object_name: str, tx_id: Optional[str] = None) -> int:
+    async def get_next_sequence(self, object_name: str, tx_id: Optional[str] = None, tenant_id: Optional[str] = None) -> int:
         """
-        Atomically increments and returns the next sequence number for an object.
-        Creates the counter starting at 1 if it doesn't exist.
+        Atomically increments and returns the next sequence number for an object
+        *within a tenant*. Creates the counter starting at 1 if it doesn't exist.
+        Counters are per-tenant so one tenant's activity is never observable (or
+        contended) by another.
         """
+        tenant_id = require_tenant(tenant_id)
         query = """
-            INSERT INTO erp_counters (object_name, current_value)
-            VALUES ($1, 1)
-            ON CONFLICT (object_name) DO UPDATE
+            INSERT INTO erp_counters (tenant_id, object_name, current_value)
+            VALUES ($1, $2, 1)
+            ON CONFLICT (tenant_id, object_name) DO UPDATE
             SET current_value = erp_counters.current_value + 1
             RETURNING current_value;
         """
 
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
-            sequence_val = await conn.fetchval(query, object_name)
+            sequence_val = await conn.fetchval(query, tenant_id, object_name)
         else:
             async with self.pool.acquire() as c:
-                sequence_val = await c.fetchval(query, object_name)
+                sequence_val = await c.fetchval(query, tenant_id, object_name)
 
         return sequence_val
     # --- RECORD CRUD OPERATIONS ---
 
     async def insert_record(self, object_name: str, payload: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> Dict[str, Any]:
+        tenant_id = require_tenant(tenant_id)
         record_id = payload.get("Id")
         if not record_id:
             raise ValueError("Cannot insert record without an 'Id'.")
@@ -53,14 +58,11 @@ class PostgresRecordsMixin:
         return dict(payload)
 
     async def get_record_by_id(self, object_name: str, record_id: str, tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        tenant_id = require_tenant(tenant_id)
         query = """
             SELECT payload FROM erp_records
             WHERE tenant_id = $1 AND object_name = $2 AND id = $3;
         """
-
-
-
-        conn = self.active_transactions.get(tx_id) if tx_id else None
 
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
@@ -74,6 +76,7 @@ class PostgresRecordsMixin:
         return None
 
     async def update_record(self, object_name: str, record_id: str, payload: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        tenant_id = require_tenant(tenant_id)
         # Pass tx_id to ensure we read from the active transaction context
         existing = await self.get_record_by_id(object_name, record_id, tenant_id, tx_id=tx_id)
         if not existing:
@@ -98,112 +101,58 @@ class PostgresRecordsMixin:
         print(f"[Postgres DB] Updated record '{record_id}' in '{object_name}' for Tenant '{tenant_id}'")
         return updated_payload
 
-    # async def query_records(self, object_name: str, filters: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    #     base_query = "SELECT payload FROM erp_records WHERE tenant_id = $1 AND object_name = $2"
-    #     params = [tenant_id, object_name]
-    # 
-    #     filter_clauses = []
-    #     for idx, (key, value) in enumerate(filters.items(), start=3):
-    #         filter_clauses.append(f"payload->>'{key}' = ${idx}")
-    #         params.append(str(value))
-    # 
-    #     if filter_clauses:
-    #         query = f"{base_query} AND " + " AND ".join(filter_clauses) + ";"
-    #     else:
-    #         query = f"{base_query};"
-    # 
-    #     conn = self.active_transactions.get(tx_id) if tx_id else None
-    #     if conn:
-    #         rows = await conn.fetch(query, *params)
-    #     else:
-    #         async with self.pool.acquire() as c:
-    #             rows = await c.fetch(query, *params)
-    # 
-    #     return [json.loads(row["payload"]) for row in rows]
-    # async def query_records(self, object_name: str, filters: Any, tenant_id: str) -> List[Dict[str, Any]]:
-    # async def query_records(self, object_name: str, filters: Any, tenant_id: str, tx_id: Optional[str] = None) -> List[Dict[str, Any]]:
     async def query_records(self, object_name: str, filters: Any, tenant_id: str, tx_id: Optional[str] = None, limit: Optional[int] = None, logic: str = "AND") -> List[Dict[str, Any]]:
+        """
+        Flow-engine / cascade query. ``filters`` is either a list of
+        ``{"field", "operator", "value"}`` conditions or a ``{field: value}``
+        equality dict. Every part is bound as a parameter (see sql_compiler).
+        """
+        tenant_id = require_tenant(tenant_id)
+        params = ParamBag([object_name, tenant_id])
+        base_query = "SELECT id, payload FROM erp_records WHERE object_name = $1::text AND tenant_id = $2::text"
 
-        # Start with the base query and tenant isolation
-        base_query = f"SELECT id, payload FROM erp_records WHERE object_name = $1 AND tenant_id = $2"
-        params = [object_name, tenant_id]
-
-        # Allowed operators mapped directly to safe SQL equivalents
-        sql_op_map = {
-            "==": "=", "!=": "!=",
-            ">": ">", "<": "<",
-            ">=": ">=", "<=": "<="
-        }
+        conditions = []
+        if isinstance(filters, list):
+            conditions = [
+                (c.get("field"), c.get("operator", "=="), c.get("value")) for c in filters
+            ]
+        elif isinstance(filters, dict):
+            conditions = [(field, "=", val) for field, val in filters.items()]
 
         where_clauses = []
-
-        # --- NEW: Process Structured JSON Array ---
-        if isinstance(filters, list):
-            for i, condition in enumerate(filters):
-                field = condition.get("field")
-                op = condition.get("operator", "==")
-                val = condition.get("value")
-
-                # Fallback to standard equals if operator is unknown/malicious
-                sql_op = sql_op_map.get(op, "=")
-
-                # Use JSONB path querying in Postgres (e.g., payload->>'Amount' > $3)
-                param_index = len(params) + 1
-                # Check for standard fields vs payload fields
-                if field in ["id", "object_name", "tenant_id"]:
-                    where_clauses.append(f"{field} {sql_op} ${param_index}")
-                else:
-                    # Cast the JSONB text to numeric if we are doing math comparisons
-                    if sql_op in [">", "<", ">=", "<="]:
-                        where_clauses.append(f"(payload->>'{field}')::numeric {sql_op} ${param_index}")
-                    else:
-                        where_clauses.append(f"payload->>'{field}' {sql_op} ${param_index}")
-
-                params.append(val)
-
-        # --- FALLBACK: Legacy Dictionary Format ---
-        # elif isinstance(filters, dict):
-        #     for field, val in filters.items():
-        #         param_index = len(params) + 1
-        #         if field in ["id", "object_name", "tenant_id"]:
-        #             where_clauses.append(f"{field} = ${param_index}")
-        #         else:
-        #             where_clauses.append(f"payload->>'{field}' = ${param_index}")
-        #         params.append(val)
-
-        ## Finalize and execute
-        # if where_clauses:
-        #     base_query += " AND " + " AND ".join(where_clauses)
+        for field, op, val in conditions:
+            if field == "id":
+                p = params.add(str(val))
+                where_clauses.append(f"id = ${p}::text")
+            else:
+                # strict=False keeps the legacy "unknown operator -> equals" behaviour
+                where_clauses.append(build_predicate(field, op, val, params, strict=False))
 
         if where_clauses:
-            # --- NEW: Apply AND/OR logic securely ---
-            join_operator = " OR " if logic.upper() == "OR" else " AND "
-            # Wrap the conditions in parentheses to isolate them from the tenant/object base query
-            base_query += " AND (" + join_operator.join(where_clauses) + ")"
-        # --- NEW: Append SQL LIMIT ---
+            join_operator = " OR " if str(logic).upper() == "OR" else " AND "
+            # Parenthesised so user conditions can never widen the tenant/object predicate
+            base_query += " AND (" + join_operator.join(f"({c})" for c in where_clauses) + ")"
+
         if limit:
             base_query += f" LIMIT {int(limit)}"
 
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
-            records = await conn.fetch(base_query, *params)
+            records = await conn.fetch(base_query, *params.values)
         else:
             async with self.pool.acquire() as c:
-                records = await c.fetch(base_query, *params)
+                records = await c.fetch(base_query, *params.values)
 
-        # return [{"id": r["id"], **(r["payload"] or {})} for r in records]
-
-        # --- NEW: Safely parse the JSON string before unpacking ---
         parsed_results = []
         for r in records:
             raw_payload = r["payload"]
-            # Parse the string into a dict if needed
             payload_dict = json.loads(raw_payload) if isinstance(raw_payload, str) else (raw_payload or {})
             parsed_results.append({"id": r["id"], **payload_dict})
 
         return parsed_results
 
     async def delete_record(self, object_name: str, record_id: str, tenant_id: str, tx_id: Optional[str] = None) -> bool:
+        tenant_id = require_tenant(tenant_id)
         query = """
             DELETE FROM erp_records
             WHERE tenant_id = $1 AND object_name = $2 AND id = $3;
@@ -224,16 +173,16 @@ class PostgresRecordsMixin:
 
     async def execute_abstract_query(self, query: 'AbstractQuery', tenant_id: str, tx_id: Optional[str] = None) -> list[dict]:
         """Compiles and executes an abstract query inside the storage layer."""
-        compiler = PostgresJsonbCompiler()
-        compiled_sql = compiler.compile(query, tenant_id)
-        print(f"[Postgres Adapter] Executing SQL: {compiled_sql}")
+        tenant_id = require_tenant(tenant_id)
+        compiled = PostgresJsonbCompiler().compile(query, tenant_id)
+        print(f"[Postgres Adapter] Executing SQL: {compiled.sql}")
 
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
-            rows = await conn.fetch(compiled_sql)
+            rows = await conn.fetch(compiled.sql, *compiled.params)
         else:
             async with self.pool.acquire() as c:
-                rows = await c.fetch(compiled_sql)
+                rows = await c.fetch(compiled.sql, *compiled.params)
 
         results = []
         for row in rows:
@@ -261,19 +210,22 @@ class PostgresRecordsMixin:
         """
         Executes a dynamic JSONB aggregation query directly in PostgreSQL.
         """
+        tenant_id = require_tenant(tenant_id)
         base_query = """
             FROM erp_records
             WHERE tenant_id = $1
               AND object_name = $2
-              AND payload->>$3 = $4
+              AND payload->>$3::text = $4::text
         """
+        params: List[Any] = [tenant_id, child_object, parent_field_name, str(parent_id)]
 
         if operation == 'COUNT':
             select_clause = "SELECT COUNT(id)"
         elif operation in ['SUM', 'MIN', 'MAX']:
             if not target_field:
                 raise ValueError(f"Rollup operation {operation} requires a target_field.")
-            select_clause = f"SELECT {operation}((payload->>'{target_field}')::numeric)"
+            params.append(target_field)
+            select_clause = f"SELECT {operation}((payload->>$5::text)::numeric)"
         else:
             raise ValueError(f"Unsupported rollup operation: {operation}")
 
@@ -281,10 +233,10 @@ class PostgresRecordsMixin:
 
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
-            result = await conn.fetchval(query, tenant_id, child_object, parent_field_name, parent_id)
+            result = await conn.fetchval(query, *params)
         else:
             async with self.pool.acquire() as c:
-                result = await c.fetchval(query, tenant_id, child_object, parent_field_name, parent_id)
+                result = await c.fetchval(query, *params)
 
         return float(result) if result is not None else 0.0
 
@@ -292,6 +244,8 @@ class PostgresRecordsMixin:
         """Persists an audit ledger entry to Postgres."""
         from dataclasses import asdict # <-- Import this at the top of the method or file
         import json
+
+        require_tenant(entry.tenant_id)
 
         query = """
             INSERT INTO erp_audit_ledger
@@ -317,6 +271,7 @@ class PostgresRecordsMixin:
         """Retrieves audit history for a specific record."""
         from foundation.core.temporal_types import LedgerEntry, AuditDelta
 
+        tenant_id = require_tenant(tenant_id)
         query = """
             SELECT tenant_id, transaction_id, object_name, record_id, actor_id, action, timestamp, deltas
             FROM erp_audit_ledger
@@ -350,19 +305,19 @@ class PostgresRecordsMixin:
 
     async def get_record_by_external_id(self, object_name: str, external_field: str, external_id: str, tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Queries a record securely using a JSONB field path."""
-        query = f"""
+        tenant_id = require_tenant(tenant_id)
+        query = """
             SELECT payload FROM erp_records
-            WHERE tenant_id = $1 AND object_name = $2 AND payload->>'{external_field}' = $3;
+            WHERE tenant_id = $1 AND object_name = $2 AND payload->>$3::text = $4::text;
         """
-        
+
         conn = self.active_transactions.get(tx_id) if tx_id else None
         if conn:
-            row = await conn.fetchrow(query, tenant_id, object_name, external_id)
+            row = await conn.fetchrow(query, tenant_id, object_name, external_field, external_id)
         else:
             async with self.pool.acquire() as c:
-                row = await c.fetchrow(query, tenant_id, object_name, external_id)
+                row = await c.fetchrow(query, tenant_id, object_name, external_field, external_id)
 
         if row:
-            import json
             return json.loads(row["payload"])
         return None

@@ -1,13 +1,19 @@
 import json
-from typing import Optional, List, Any, Dict
+from typing import Optional, List, Any, Dict, Tuple
 from foundation.core.schema_types import (
     ObjectDefinition, FieldDefinition, FieldType, ReferenceConfig, ValidationRuleDefinition,
     FlowDefinition, FlowVariableDefinition, FlowStepDefinition, RelationshipType, DeletionBehavior,
     RollupConfig, RollupOperation
 )
+from foundation.tenancy import require_tenant
 
 class PostgresSchemaMixin:
-    """Mixin handling metadata schema persistence."""
+    """
+    Mixin handling metadata schema persistence.
+
+    Object schemas are per-tenant: every operation below is scoped to the active
+    tenant (see foundation.tenancy) and fails closed without one.
+    """
 
     # --- SCHEMA OPERATIONS ---
 
@@ -60,29 +66,31 @@ class PostgresSchemaMixin:
 
         }
 
-        # ---> ADD THIS DEBUG PRINT <---
+        tenant_id = require_tenant()
         query = """
-            INSERT INTO erp_schemas (object_name, schema_json)
-            VALUES ($1, $2::jsonb)
-            ON CONFLICT (object_name) DO UPDATE
+            INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
+            VALUES ($1, $2, $3::jsonb)
+            ON CONFLICT (tenant_id, object_name) DO UPDATE
             SET schema_json = EXCLUDED.schema_json;
         """
         async with self.pool.acquire() as conn:
 
-            await conn.execute(query, schema.object_name, json.dumps(schema_dict))
-        print(f"[Postgres DB] Saved schema for '{schema.object_name}'")
+            await conn.execute(query, tenant_id, schema.object_name, json.dumps(schema_dict))
+        print(f"[Postgres DB] Saved schema for '{schema.object_name}' (tenant '{tenant_id}')")
 
     async def get_schema(self, object_name: str) -> Optional[ObjectDefinition]:
-        query = "SELECT schema_json FROM erp_schemas WHERE object_name = $1;"
+        tenant_id = require_tenant()
+        query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;"
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(query, object_name)
+            row = await conn.fetchrow(query, tenant_id, object_name)
 
         if not row:
             return None
 
-        schema_dict = json.loads(row["schema_json"])
+        return self._deserialize_schema(row["schema_json"])
 
-        # ---> ADD THIS DEBUG PRINT <---
+    def _deserialize_schema(self, raw_schema_json: Any) -> ObjectDefinition:
+        schema_dict = json.loads(raw_schema_json) if isinstance(raw_schema_json, str) else raw_schema_json
 
         fields = {}
 
@@ -143,48 +151,58 @@ class PostgresSchemaMixin:
         return obj_def
 
     async def get_all_schemas(self) -> List[ObjectDefinition]:
-        """Fetches all object schemas from the erp_schemas table."""
-        query = "SELECT object_name FROM erp_schemas;"
+        """Fetches all object schemas of the active tenant."""
+        tenant_id = require_tenant()
+        query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1;"
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(query, tenant_id)
+
+        return [self._deserialize_schema(row["schema_json"]) for row in rows]
+
+    async def get_all_schemas_across_tenants(self) -> List[Tuple[str, ObjectDefinition]]:
+        """
+        PLATFORM-LEVEL, not tenant-scoped: every (tenant_id, schema) pair.
+        Only for process start-up work such as rebuilding the in-memory
+        relationship graph. Never expose this through an API.
+        """
+        query = "SELECT tenant_id, schema_json FROM erp_schemas ORDER BY tenant_id, object_name;"
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(query)
-
-        schemas = []
-        for row in rows:
-            schema = await self.get_schema(row["object_name"])
-            if schema:
-                schemas.append(schema)
-
-        return schemas
+        return [(row["tenant_id"], self._deserialize_schema(row["schema_json"])) for row in rows]
 
     async def list_all_schema_names(self) -> List[str]:
-        """Queries the database abstraction for all registered object schema names."""
-        query = "SELECT object_name FROM erp_schemas;"
+        """Names of every object schema registered for the active tenant."""
+        tenant_id = require_tenant()
+        query = "SELECT object_name FROM erp_schemas WHERE tenant_id = $1;"
         async with self.pool.acquire() as conn:
-            rows = await conn.fetch(query)
+            rows = await conn.fetch(query, tenant_id)
         return [row["object_name"] for row in rows]
 
 
     async def delete_schema(self, object_name: str) -> None:
             """
-            Executes a transactional wipe of the object's schema definition 
-            AND all physical records, counters, and audit trails associated with it.
+            Executes a transactional wipe of the object's schema definition
+            AND all physical records, counters, and audit trails associated with it
+            -- for the ACTIVE TENANT ONLY. Other tenants' schemas and data with the
+            same object name are never touched.
             """
+            tenant_id = require_tenant()
             async with self.pool.acquire() as conn:
                 # Wrap in a transaction so if data wipe fails, the schema isn't orphaned
                 async with conn.transaction():
                     # 1. Wipe the blueprint definition
-                    await conn.execute("DELETE FROM erp_schemas WHERE object_name = $1;", object_name)
-                    
+                    await conn.execute("DELETE FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
+
                     # 2. Wipe the physical JSONB records
-                    await conn.execute("DELETE FROM erp_records WHERE object_name = $1;", object_name)
-                    
+                    await conn.execute("DELETE FROM erp_records WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
+
                     # 3. Wipe the ID counters (so if recreated, IDs start fresh)
-                    await conn.execute("DELETE FROM erp_counters WHERE object_name = $1;", object_name)
-                    
+                    await conn.execute("DELETE FROM erp_counters WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
+
                     # 4. Wipe the audit ledger history for this object
-                    await conn.execute("DELETE FROM erp_audit_ledger WHERE object_name = $1;", object_name)
-                    
-            print(f"[Postgres DB] Successfully wiped schema and physical data footprint for '{object_name}'")
+                    await conn.execute("DELETE FROM erp_audit_ledger WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
+
+            print(f"[Postgres DB] Successfully wiped schema and physical data footprint for '{object_name}' (tenant '{tenant_id}')")
 
     # --- SERIALIZATION HELPERS ---
     def _serialize_config(self, config: Any) -> Any:

@@ -34,7 +34,7 @@ async def share_record_endpoint(
 ):
     """API endpoint to explicitly share a record with another user in the same tenant."""
     await services.req_manager.prepare_request(x_tenant_id, x_user_id, [])   # caller must belong to the tenant
-    target = await services.sec_repo.get_user(request.target_user_id)
+    target = await services.sec_repo.get_user(request.target_user_id, x_tenant_id)
     if not target or target.tenant_id != x_tenant_id:
         raise HTTPException(status_code=404, detail="Target user not found in your tenant.")
 
@@ -120,11 +120,12 @@ class FLSToggleRequest(BaseModel):
 @router.post("/permissions/field")
 async def update_field_security(
     req: FLSToggleRequest,
+    x_tenant_id: str = Header(...),
+    x_user_id: str = Header(...),
     x_execution_mode: str = Header("USER")
 ):
-    """Allows SYSTEM mode to restrict field access for a specific profile."""
-    if x_execution_mode != 'SYSTEM':
-        raise HTTPException(status_code=403, detail="Only SYSTEM mode can configure FLS.")
+    """Allows SYSTEM mode to restrict field access for a specific profile (in the caller's tenant)."""
+    await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
 
     try:
         # The router now simply delegates to the Core domain service!
@@ -246,7 +247,7 @@ async def create_user(
     if not profile:
         raise HTTPException(status_code=404, detail=f"Cannot assign user: Profile '{req.profile_id}' does not exist.")
 
-    if await services.sec_repo.get_user(req.user_id):
+    if await services.sec_repo.get_user(req.user_id, x_tenant_id):
         raise HTTPException(status_code=409, detail=f"User '{req.user_id}' already exists.")
 
     new_user = User(
@@ -307,7 +308,7 @@ async def update_user(
     """Admin endpoint to modify a user in the caller's own tenant."""
     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
 
-    user = await services.sec_repo.get_user(user_id)
+    user = await services.sec_repo.get_user(user_id, x_tenant_id)
     if not user or user.tenant_id != x_tenant_id:
         raise HTTPException(status_code=404, detail="User not found.")
 
@@ -351,9 +352,11 @@ async def list_users(
 async def revoke_share_endpoint(
     record_id: str,
     target_user_id: str,
+    x_tenant_id: str = Header(...),
     x_user_id: str = Header(..., description="The ID of the user attempting to revoke access")
 ):
-    """API endpoint to revoke explicit record sharing."""
+    """API endpoint to revoke explicit record sharing (within the caller's tenant)."""
+    await services.req_manager.prepare_request(x_tenant_id, x_user_id, [])   # caller must belong to the tenant
     try:
         # Note: You will need to add a 'revoke_access' method to SecurityPolicyCore 
         # that verifies the actor has 'EDIT' rights before deleting the share from the repo.
@@ -385,7 +388,7 @@ async def delete_user(
 
     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
 
-    target = await services.sec_repo.get_user(user_id)
+    target = await services.sec_repo.get_user(user_id, x_tenant_id)
     if not target or target.tenant_id != x_tenant_id:
         raise HTTPException(status_code=404, detail="User not found.")
     if user_id == x_user_id:
@@ -419,6 +422,9 @@ async def delete_profile(
     """Admin endpoint to remove a profile from BOTH Identity and Metadata layers."""
     if x_execution_mode != 'SYSTEM':
         raise HTTPException(status_code=403, detail="Only SYSTEM mode can delete profiles.")
+
+    # The caller must be a real user of this tenant BEFORE anything is deleted.
+    await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
 
     try:
         # 1. Remove the Security Profile 

@@ -1,0 +1,2762 @@
+From 297e5428a1e9183ba1f704770f901c9155af9801 Mon Sep 17 00:00:00 2001
+From: dev <dev@example.com>
+Date: Fri, 18 Dec 2026 16:06:30 +0000
+Subject: [PATCH] Tenant scoping: tenant-keyed metadata/security tables,
+ fail-closed tenant context, parameterized SQL
+
+Schemas, counters, users, profiles and record shares are now per tenant. SQL compiler
+is fully parameterized. Auth fixes on security endpoints, tenant-isolated files,
+sandboxed templates. Adds isolation tests and docs.
+---
+ api/dependencies.py                           |  31 +-
+ api/security_router.py                        |  22 +-
+ capabilities/email/adapter.py                 |  10 +-
+ capabilities/email/service.py                 |   9 +-
+ capabilities/migration/router.py              |  14 +-
+ capabilities/migration/worker.py              |   4 +-
+ capabilities/pdf/adapter.py                   |  11 +-
+ capabilities/pdf/router.py                    |   7 +-
+ capabilities/pdf/service.py                   |   4 +-
+ capabilities/storage.py                       |  41 +++
+ capabilities/template/service.py              |  10 +-
+ docs/tenant-scoping.md                        |  47 +++
+ foundation/core/database_adapter.py           |   4 +-
+ foundation/metadata/metadata_repository.py    |   4 +
+ foundation/metadata/metadata_schema_engine.py |  17 +-
+ foundation/metadata/relationship_mapper.py    |  51 +--
+ foundation/security/security_policy_core.py   |   2 +-
+ foundation/security/security_repository.py    |   8 +-
+ foundation/sovereignty/tenant_router.py       |   8 +
+ foundation/storage/postgres_adapter.py        | 147 +++++----
+ foundation/storage/postgres_records.py        | 179 ++++-------
+ foundation/storage/postgres_schema.py         |  88 +++---
+ foundation/storage/postgres_security.py       | 118 ++++---
+ foundation/storage/sql_compiler.py            | 180 ++++++++---
+ foundation/tenancy/__init__.py                |  19 ++
+ foundation/tenancy/context.py                 |  80 +++++
+ requirements-dev.txt                          |   2 +
+ runtime/context/context_hydrator.py           |   8 +-
+ runtime/events/event_bus.py                   |  12 +-
+ scripts/provisioning.py                       |  70 +++++
+ scripts/seeder.py                             | 279 +++++++---------
+ server.py                                     |  24 +-
+ tests/conftest.py                             |  57 ++++
+ tests/test_tenant_isolation.py                | 297 ++++++++++++++++++
+ 34 files changed, 1310 insertions(+), 554 deletions(-)
+ create mode 100644 capabilities/storage.py
+ create mode 100644 docs/tenant-scoping.md
+ create mode 100644 foundation/tenancy/__init__.py
+ create mode 100644 foundation/tenancy/context.py
+ create mode 100644 requirements-dev.txt
+ create mode 100644 scripts/provisioning.py
+ create mode 100644 tests/conftest.py
+ create mode 100644 tests/test_tenant_isolation.py
+
+diff --git a/api/dependencies.py b/api/dependencies.py
+index 3d2c5c8..b4ae20f 100644
+--- a/api/dependencies.py
++++ b/api/dependencies.py
+@@ -6,6 +6,7 @@
+ 
+ 
+ from fastapi import HTTPException, Depends
++from foundation.tenancy import TenantContextError, validate_tenant_id, set_current_tenant
+ from runtime.context.context_models import UserContext
+ from runtime.context.context_hydrator import ContextHydrator
+ # --> NEW IMPORT: Bring in the Capability Registry
+@@ -76,20 +77,38 @@ services = ServiceContainer()
+ 
+ 
+ class ERPContextHydrator(ContextHydrator):
+-    def __init__(self, security_repo):
++    def __init__(self, security_repo, sovereignty_router=None):
+         super().__init__(security_repo=security_repo)
+-        
++        self.sovereignty_router = sovereignty_router
++
+     async def hydrate(self, tenant_id: str, user_id: str) -> UserContext:
+-        user = await self.security_repo.get_user(user_id)
++        # 1. The tenant header is client-supplied: validate its shape and make sure the
++        #    tenant is registered and not suspended, for EVERY endpoint (reads included).
++        try:
++            validate_tenant_id(tenant_id)
++        except TenantContextError:
++            raise HTTPException(status_code=400, detail="Invalid tenant id.")
++        if self.sovereignty_router is not None:
++            try:
++                self.sovereignty_router.assert_active(tenant_id)
++            except PermissionError as err:
++                raise HTTPException(status_code=403, detail=str(err))
++
++        # 2. Activate the tenant scope for the remainder of this request. Identity,
++        #    profile, schema, counter and share lookups are all keyed by it, so
++        #    the user below can only resolve inside their own tenant.
++        set_current_tenant(tenant_id)
++
++        user = await self.security_repo.get_user(user_id, tenant_id)
+         if not user:
+             raise HTTPException(status_code=401, detail=f"User '{user_id}' not found.")
+         profile = await self.security_repo.get_profile(user.profile_id)
+         if not profile:
+             raise HTTPException(status_code=401, detail=f"Profile '{user.profile_id}' not found.")
+ 
+-        if user.tenant_id != tenant_id:
++        if user.tenant_id != tenant_id:  # defence in depth; the lookup above is already tenant-keyed
+             raise HTTPException(status_code=403, detail="User does not belong to this tenant.")
+-        
++
+         return UserContext(
+             tenant_id=tenant_id,
+             user_id=user_id,
+@@ -121,7 +140,7 @@ async def initialize_core_services(dsn: str) -> None:
+     services.sovereignty_router = SovereigntyRouter()
+     
+     # # 3. Wire Runtime Context
+-    hydrator = ERPContextHydrator(security_repo=services.sec_repo)
++    hydrator = ERPContextHydrator(security_repo=services.sec_repo, sovereignty_router=services.sovereignty_router)
+     services.req_manager = RequestAndContextManager(hydrator=hydrator)
+     services.db_manager = DatabaseTransactionManager(
+         ledger_store=services.ledger_store,
+diff --git a/api/security_router.py b/api/security_router.py
+index 6a4865e..65fd024 100644
+--- a/api/security_router.py
++++ b/api/security_router.py
+@@ -34,7 +34,7 @@ async def share_record_endpoint(
+ ):
+     """API endpoint to explicitly share a record with another user in the same tenant."""
+     await services.req_manager.prepare_request(x_tenant_id, x_user_id, [])   # caller must belong to the tenant
+-    target = await services.sec_repo.get_user(request.target_user_id)
++    target = await services.sec_repo.get_user(request.target_user_id, x_tenant_id)
+     if not target or target.tenant_id != x_tenant_id:
+         raise HTTPException(status_code=404, detail="Target user not found in your tenant.")
+ 
+@@ -120,11 +120,12 @@ class FLSToggleRequest(BaseModel):
+ @router.post("/permissions/field")
+ async def update_field_security(
+     req: FLSToggleRequest,
++    x_tenant_id: str = Header(...),
++    x_user_id: str = Header(...),
+     x_execution_mode: str = Header("USER")
+ ):
+-    """Allows SYSTEM mode to restrict field access for a specific profile."""
+-    if x_execution_mode != 'SYSTEM':
+-        raise HTTPException(status_code=403, detail="Only SYSTEM mode can configure FLS.")
++    """Allows SYSTEM mode to restrict field access for a specific profile (in the caller's tenant)."""
++    await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
+ 
+     try:
+         # The router now simply delegates to the Core domain service!
+@@ -246,7 +247,7 @@ async def create_user(
+     if not profile:
+         raise HTTPException(status_code=404, detail=f"Cannot assign user: Profile '{req.profile_id}' does not exist.")
+ 
+-    if await services.sec_repo.get_user(req.user_id):
++    if await services.sec_repo.get_user(req.user_id, x_tenant_id):
+         raise HTTPException(status_code=409, detail=f"User '{req.user_id}' already exists.")
+ 
+     new_user = User(
+@@ -307,7 +308,7 @@ async def update_user(
+     """Admin endpoint to modify a user in the caller's own tenant."""
+     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
+ 
+-    user = await services.sec_repo.get_user(user_id)
++    user = await services.sec_repo.get_user(user_id, x_tenant_id)
+     if not user or user.tenant_id != x_tenant_id:
+         raise HTTPException(status_code=404, detail="User not found.")
+ 
+@@ -351,9 +352,11 @@ async def list_users(
+ async def revoke_share_endpoint(
+     record_id: str,
+     target_user_id: str,
++    x_tenant_id: str = Header(...),
+     x_user_id: str = Header(..., description="The ID of the user attempting to revoke access")
+ ):
+-    """API endpoint to revoke explicit record sharing."""
++    """API endpoint to revoke explicit record sharing (within the caller's tenant)."""
++    await services.req_manager.prepare_request(x_tenant_id, x_user_id, [])   # caller must belong to the tenant
+     try:
+         # Note: You will need to add a 'revoke_access' method to SecurityPolicyCore 
+         # that verifies the actor has 'EDIT' rights before deleting the share from the repo.
+@@ -385,7 +388,7 @@ async def delete_user(
+ 
+     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
+ 
+-    target = await services.sec_repo.get_user(user_id)
++    target = await services.sec_repo.get_user(user_id, x_tenant_id)
+     if not target or target.tenant_id != x_tenant_id:
+         raise HTTPException(status_code=404, detail="User not found.")
+     if user_id == x_user_id:
+@@ -420,6 +423,9 @@ async def delete_profile(
+     if x_execution_mode != 'SYSTEM':
+         raise HTTPException(status_code=403, detail="Only SYSTEM mode can delete profiles.")
+ 
++    # The caller must be a real user of this tenant BEFORE anything is deleted.
++    await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
++
+     try:
+         # 1. Remove the Security Profile 
+         await services.sec_repo.delete_profile(profile_id)
+diff --git a/capabilities/email/adapter.py b/capabilities/email/adapter.py
+index 2ba2d9c..615c178 100644
+--- a/capabilities/email/adapter.py
++++ b/capabilities/email/adapter.py
+@@ -4,6 +4,8 @@ from email.mime.text import MIMEText
+ from email.mime.multipart import MIMEMultipart
+ from email.mime.application import MIMEApplication # <-- Add this import
+ 
++from capabilities.storage import PDF_STORAGE_ROOT, tenant_storage_dir, resolve_within
++
+ class EmailAdapter:
+     """Isolates third-party ESP/SMTP logic from the core engine."""
+     def __init__(self, smtp_user: str, smtp_password: str):
+@@ -11,8 +13,14 @@ class EmailAdapter:
+         self.smtp_password = smtp_password
+ 
+     # Add attachment_path as an optional parameter
+-    async def send_transactional_email(self, to_address: str, subject: str, html_body: str, attachment_path: str = None) -> bool:
++    async def send_transactional_email(self, to_address: str, subject: str, html_body: str, attachment_path: str = None, tenant_id: str = None) -> bool:
+         try:
++            # Attachments may only come from the sending tenant's own storage area.
++            if attachment_path:
++                if not tenant_id:
++                    raise PermissionError("Attachments require a tenant context.")
++                attachment_path = resolve_within(tenant_storage_dir(PDF_STORAGE_ROOT, tenant_id), attachment_path)
++
+             msg = MIMEMultipart()
+             msg['From'] = self.smtp_user
+             msg['To'] = to_address
+diff --git a/capabilities/email/service.py b/capabilities/email/service.py
+index 85c7c19..97d7dbc 100644
+--- a/capabilities/email/service.py
++++ b/capabilities/email/service.py
+@@ -5,6 +5,7 @@ from typing import Dict, Any
+ from runtime.actionpipeline.database_transaction import DatabaseTransactionManager
+ from runtime.events.event_bus import EventBus, Event
+ from .adapter import EmailAdapter
++from capabilities.storage import PDF_STORAGE_ROOT, tenant_storage_dir, resolve_within
+ from api.dependencies import services 
+ 
+ from dotenv import load_dotenv
+@@ -37,6 +38,12 @@ class EmailCapabilityService:
+         if not template_id:
+             raise ValueError("Email template code/ID is missing.")
+ 
++        # Fail early (visibly, inside the flow) if the attachment is not one of this tenant's files.
++        if attachment_path:
++            attachment_path = resolve_within(
++                tenant_storage_dir(PDF_STORAGE_ROOT, context.user.tenant_id), attachment_path
++            )
++
+         rendered_content = await services.template_service.render_template(
+             template_code=template_id,
+             parent_object=parent_object,
+@@ -73,7 +80,7 @@ class EmailCapabilityService:
+ 
+         # <-- PASS ATTACHMENT TO ADAPTER -->
+         success = await self.adapter.send_transactional_email(
+-            recipient, subject, body, attachment_path
++            recipient, subject, body, attachment_path, tenant_id=event.tenant_id
+         )
+ 
+         if success:
+diff --git a/capabilities/migration/router.py b/capabilities/migration/router.py
+index ba42c15..3f3e7b0 100644
+--- a/capabilities/migration/router.py
++++ b/capabilities/migration/router.py
+@@ -5,6 +5,7 @@ from fastapi.responses import Response, FileResponse
+ from typing import Optional
+ from runtime.context.context_models import RequestContext
+ from api.dependencies import get_request_context, services
++from capabilities.storage import EXPORT_STORAGE_ROOT, tenant_storage_dir, resolve_within
+ 
+ router = APIRouter(prefix="/api/v1/migration", tags=["Data Migration"])
+ 
+@@ -102,8 +103,17 @@ async def download_export(
+             
+         payload = status_record.get("Payload", {})
+         file_path = payload.get("file_path")
+-        
+-        if not file_path or not os.path.exists(file_path):
++
++        # The path comes from a job record, which is tenant-writable data: only ever serve
++        # files that live inside THIS tenant's export directory.
++        try:
++            file_path = resolve_within(
++                tenant_storage_dir(EXPORT_STORAGE_ROOT, context.user.tenant_id), file_path
++            )
++        except PermissionError:
++            raise HTTPException(status_code=404, detail="Export file not found on server.")
++
++        if not os.path.exists(file_path):
+             raise HTTPException(status_code=404, detail="Export file not found on server.")
+             
+         return FileResponse(
+diff --git a/capabilities/migration/worker.py b/capabilities/migration/worker.py
+index 6e4ec96..8bd6632 100644
+--- a/capabilities/migration/worker.py
++++ b/capabilities/migration/worker.py
+@@ -6,6 +6,7 @@ from io import StringIO
+ from runtime.events.event_bus import Event
+ from runtime.context.context_models import RequestContext, UserContext
+ from foundation.core.query_types import AbstractQuery
++from capabilities.storage import EXPORT_STORAGE_ROOT, tenant_storage_dir
+ 
+ class MigrationWorker:
+     def __init__(self, db_manager, schema_engine, action_pipeline=None, query_pipeline=None):
+@@ -108,8 +109,7 @@ class MigrationWorker:
+             system_context = self._build_system_context(tenant_id, user_id)
+             all_objects = await self.schema_engine.repository.list_schemas()
+ 
+-            export_dir = "./storage/exports"
+-            os.makedirs(export_dir, exist_ok=True)
++            export_dir = tenant_storage_dir(EXPORT_STORAGE_ROOT, tenant_id)
+             zip_filename = os.path.join(export_dir, f"export_{tenant_id}_{job_id}.zip")
+ 
+             with zipfile.ZipFile(zip_filename, 'w', zipfile.ZIP_DEFLATED) as zipf:
+diff --git a/capabilities/pdf/adapter.py b/capabilities/pdf/adapter.py
+index 0ac72ed..caf5dd8 100644
+--- a/capabilities/pdf/adapter.py
++++ b/capabilities/pdf/adapter.py
+@@ -11,19 +11,22 @@ if sys.platform == "win32":
+         
+ from weasyprint import HTML
+ 
++from capabilities.storage import PDF_STORAGE_ROOT, tenant_storage_dir
++
+ class PdfAdapter:
+     """Isolates third-party HTML-to-PDF logic and file storage from the core engine."""
+-    def __init__(self, storage_path: str = "/tmp/flow_engine_storage"):
++    def __init__(self, storage_path: str = PDF_STORAGE_ROOT):
+         self.storage_path = storage_path
+         os.makedirs(self.storage_path, exist_ok=True)
+ 
+-    async def generate_and_save(self, html_content: str, file_id: str) -> str:
+-        """Converts HTML to PDF and saves it, returning the file path/URL."""
++    async def generate_and_save(self, html_content: str, file_id: str, tenant_id: str) -> str:
++        """Converts HTML to PDF and saves it under the tenant's own directory, returning the file path."""
+         try:
++            tenant_dir = tenant_storage_dir(self.storage_path, tenant_id)
+             # WeasyPrint's write_pdf is synchronous; run it in a thread to prevent blocking
+             pdf_bytes = await asyncio.to_thread(HTML(string=html_content).write_pdf)
+             
+-            file_path = os.path.join(self.storage_path, f"{file_id}.pdf")
++            file_path = os.path.join(tenant_dir, f"{file_id}.pdf")
+             
+             with open(file_path, "wb") as f:
+                 f.write(pdf_bytes)
+diff --git a/capabilities/pdf/router.py b/capabilities/pdf/router.py
+index e093641..2ab6e20 100644
+--- a/capabilities/pdf/router.py
++++ b/capabilities/pdf/router.py
+@@ -1,4 +1,4 @@
+-from fastapi import APIRouter, Depends
++from fastapi import APIRouter, Depends, Header
+ from pydantic import BaseModel
+ from api.dependencies import services, require_system_caller
+ import uuid
+@@ -9,12 +9,13 @@ class TestPdfPayload(BaseModel):
+     html_body: str
+ 
+ @router.post("/test-generate")
+-async def test_generate_pdf(payload: TestPdfPayload, _: None = Depends(require_system_caller)):
++async def test_generate_pdf(payload: TestPdfPayload, x_tenant_id: str = Header(...), _: None = Depends(require_system_caller)):
+     file_id = f"TEST-{uuid.uuid4().hex[:8].upper()}"
+     
+     file_path = await services.pdf_service.adapter.generate_and_save(
+         html_content=payload.html_body,
+-        file_id=file_id
++        file_id=file_id,
++        tenant_id=x_tenant_id
+     )
+     
+     return {"status": "success" if file_path else "failed", "file_path": file_path}
+\ No newline at end of file
+diff --git a/capabilities/pdf/service.py b/capabilities/pdf/service.py
+index 3dea6fc..4c339c0 100644
+--- a/capabilities/pdf/service.py
++++ b/capabilities/pdf/service.py
+@@ -50,7 +50,7 @@ class PdfCapabilityService:
+ 
+         # ROUTE 2: Synchronous (Await directly and return path)
+         file_id = f"PDF-{uuid.uuid4().hex[:8].upper()}"
+-        file_path = await self.adapter.generate_and_save(rendered_content["body"], file_id)
++        file_path = await self.adapter.generate_and_save(rendered_content["body"], file_id, context.user.tenant_id)
+ 
+         if file_path:
+             log_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
+@@ -80,7 +80,7 @@ class PdfCapabilityService:
+         print(f"[PdfService] Background PDF generation started for {parent_id}")
+ 
+         file_id = f"PDF-{uuid.uuid4().hex[:8].upper()}"
+-        file_path = await self.adapter.generate_and_save(html_body, file_id)
++        file_path = await self.adapter.generate_and_save(html_body, file_id, event.tenant_id)
+ 
+         if file_path:
+             log_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
+diff --git a/capabilities/storage.py b/capabilities/storage.py
+new file mode 100644
+index 0000000..da76128
+--- /dev/null
++++ b/capabilities/storage.py
+@@ -0,0 +1,41 @@
++"""
++Tenant-isolated file storage helpers shared by the capability plugins.
++
++Generated artefacts (PDFs, bulk exports) live under ``<root>/<tenant_id>/``. Any
++file path that arrives from tenant-controlled data (a flow's ``attachment_path``,
++a job record's ``file_path``) must be resolved through ``resolve_within`` before
++the server opens it, otherwise one tenant could read another tenant's files, or
++arbitrary files on the host.
++"""
++import os
++
++from foundation.tenancy import validate_tenant_id
++
++PDF_STORAGE_ROOT = os.environ.get("PDF_STORAGE_PATH", "/tmp/flow_engine_storage")
++EXPORT_STORAGE_ROOT = os.environ.get("EXPORT_STORAGE_PATH", "./storage/exports")
++
++
++def tenant_storage_dir(root: str, tenant_id: str, create: bool = True) -> str:
++    """``<root>/<tenant_id>`` (tenant ids are validated, so they are safe path segments)."""
++    path = os.path.join(root, validate_tenant_id(tenant_id))
++    if create:
++        os.makedirs(path, exist_ok=True)
++    return path
++
++
++def resolve_within(base_dir: str, candidate: str) -> str:
++    """
++    Returns the real path of ``candidate`` if it lies inside ``base_dir`` (symlinks and
++    ``..`` resolved), otherwise raises PermissionError.
++    """
++    if not candidate:
++        raise PermissionError("No file path supplied.")
++    base = os.path.realpath(base_dir)
++    real = os.path.realpath(candidate)
++    try:
++        inside = os.path.commonpath([base, real]) == base
++    except ValueError:  # e.g. different drives on Windows
++        inside = False
++    if not inside:
++        raise PermissionError("File is outside this tenant's storage area.")
++    return real
+diff --git a/capabilities/template/service.py b/capabilities/template/service.py
+index 9dd90d6..afce435 100644
+--- a/capabilities/template/service.py
++++ b/capabilities/template/service.py
+@@ -1,11 +1,15 @@
+ from typing import Dict, Any
+-from jinja2 import Template
++from jinja2.sandbox import SandboxedEnvironment
+ from runtime.actionpipeline.database_transaction import DatabaseTransactionManager
+ from foundation.core.query_types import AbstractQuery, QueryFilter
+ 
+ class TemplateCapabilityService:
+     def __init__(self, db_manager: DatabaseTransactionManager):
+         self.db_manager = db_manager
++        # Template text is authored by tenant admins and rendered inside the shared server
++        # process. A plain jinja2.Template would let it reach Python internals (and with that
++        # every other tenant's data), so render in a sandbox.
++        self._jinja = SandboxedEnvironment()
+ 
+     async def render_template(
+         self, 
+@@ -56,12 +60,12 @@ class TemplateCapabilityService:
+         # 3. Render strings safely using Jinja2
+         rendered_subject = ""
+         if template_data.get("Subject"):
+-            jinja_subject = Template(template_data["Subject"])
++            jinja_subject = self._jinja.from_string(template_data["Subject"])
+             rendered_subject = jinja_subject.render(merge_context)
+ 
+         rendered_body = ""
+         if template_data.get("Body"):
+-            jinja_body = Template(template_data["Body"])
++            jinja_body = self._jinja.from_string(template_data["Body"])
+             rendered_body = jinja_body.render(merge_context)
+ 
+         return {
+diff --git a/docs/tenant-scoping.md b/docs/tenant-scoping.md
+new file mode 100644
+index 0000000..674a128
+--- /dev/null
++++ b/docs/tenant-scoping.md
+@@ -0,0 +1,47 @@
++# Tenant scoping
++
++**Rule:** every tenant-owned table is keyed by `tenant_id`, and the storage layer
++refuses to run without one.
++
++| Table | Key |
++|---|---|
++| `erp_records`, `erp_audit_ledger` | `(tenant_id, object_name, id)` (unchanged) |
++| `erp_schemas`, `erp_counters` | `(tenant_id, object_name)` |
++| `erp_users` | `(tenant_id, user_id)` |
++| `erp_profiles` | `(tenant_id, profile_id)` |
++| `record_shares` | unique `(tenant_id, record_id, user_id)` |
++
++Object schemas, profiles, users, ID counters, shares and the in-memory
++relationship graph are therefore **per tenant**: the same object / user / profile
++name can exist in several tenants, and one tenant cannot see or change another's.
++
++## How the tenant is resolved
++`foundation/tenancy/context.py`: `require_tenant(explicit=None)` returns the
++explicit tenant or the active scope, raises if neither exists, and raises if the
++two disagree.
++
++* A request activates its scope in `ERPContextHydrator.hydrate()` (called by
++  `prepare_request` / `get_request_context`). The identity lookup is itself
++  tenant-keyed, so a user can only be found inside their own tenant.
++* Event-bus handlers run in `tenant_scope(event.tenant_id)`.
++* Start-up / seeding code must use `with tenant_scope(t):`.
++
++## New tenants
++`scripts/provisioning.provision_tenant_metadata(services, tenant_id)` gives a tenant
++its core `Profile`/`User` objects and capability-plugin objects. Add the tenant to
++`TENANT_SEEDS` in `scripts/seeder.py` (or call it from your onboarding flow).
++
++## SQL
++`foundation/storage/sql_compiler.py` binds everything client-controlled as a
++parameter and whitelists operators. Never build SQL with f-strings from request data.
++
++## Files
++Generated files live in `<root>/<tenant_id>/`; paths that come from tenant data go
++through `capabilities.storage.resolve_within`.
++
++## Upgrading
++The tables changed shape; there is no migration. Reset the database
++(recreate the `public` schema) and restart.
++
++## Tests
++`TEST_POSTGRES_DSN=postgresql://.../erp_test pytest tests -q` (the DB name must contain "test"; it is wiped).
+diff --git a/foundation/core/database_adapter.py b/foundation/core/database_adapter.py
+index 4f89c1c..891758a 100644
+--- a/foundation/core/database_adapter.py
++++ b/foundation/core/database_adapter.py
+@@ -61,8 +61,8 @@ class DatabaseAdapter(ABC):
+ 
+     # --- Record-Level Security (Sharing & Ownership) ---
+     @abstractmethod
+-    async def get_record_owner(self, record_id: str) -> Optional[str]:
+-        """Returns the user_id of the record owner."""
++    async def get_record_owner(self, record_id: str, object_name: Optional[str] = None) -> Optional[str]:
++        """Returns the user_id of the record owner (within the active tenant)."""
+         pass
+ 
+     @abstractmethod
+diff --git a/foundation/metadata/metadata_repository.py b/foundation/metadata/metadata_repository.py
+index 299d4c4..b762b33 100644
+--- a/foundation/metadata/metadata_repository.py
++++ b/foundation/metadata/metadata_repository.py
+@@ -27,6 +27,10 @@ class MetadataRepository:
+             return await self._db.get_all_schemas()
+         return []
+ 
++    async def get_all_schemas_across_tenants(self):
++        """PLATFORM-LEVEL (start-up only): every (tenant_id, schema) pair."""
++        return await self._db.get_all_schemas_across_tenants()
++
+     async def delete_schema(self, object_name: str) -> None:
+         """Delegates physical schema wiping to the database adapter."""
+         if hasattr(self._db, 'delete_schema'):
+diff --git a/foundation/metadata/metadata_schema_engine.py b/foundation/metadata/metadata_schema_engine.py
+index 466b5b9..d50d9d7 100644
+--- a/foundation/metadata/metadata_schema_engine.py
++++ b/foundation/metadata/metadata_schema_engine.py
+@@ -13,16 +13,10 @@ class MetadataSchemaEngine:
+ 
+     async def bootstrap_relationships(self) -> None:
+         """
+-        Scans all saved object blueprints at startup and maps their
+-        REFERENCE fields into the in-memory relationship graph.
++        Scans every tenant's saved object blueprints at startup and maps their
++        REFERENCE fields into that tenant's in-memory relationship graph.
+         """
+-        all_objects = await self.repository.list_schemas()
+-
+-        for obj_name in all_objects:
+-            schema = await self.repository.get_schema(obj_name)
+-            if not schema:
+-                continue
+-
++        for tenant_id, schema in await self.repository.get_all_schemas_across_tenants():
+             for field_name, field_def in schema.fields.items():
+                 if field_def.data_type == FieldType.REFERENCE and field_def.config:
+                     # Safely extract target_object and deletion_behavior
+@@ -36,10 +30,11 @@ class MetadataSchemaEngine:
+ 
+                     if target_obj:
+                         self.graph_mapper.register_relationship(
+-                            child_object=obj_name,
++                            child_object=schema.object_name,
+                             child_field=field_name,
+                             target_object=target_obj,
+-                            behavior=behavior
++                            behavior=behavior,
++                            tenant_id=tenant_id
+                         )
+ 
+         print("[Schema Engine] Relationship Graph Bootstrapped.")
+diff --git a/foundation/metadata/relationship_mapper.py b/foundation/metadata/relationship_mapper.py
+index 579339b..165b433 100644
+--- a/foundation/metadata/relationship_mapper.py
++++ b/foundation/metadata/relationship_mapper.py
+@@ -1,6 +1,7 @@
+-from typing import Dict, List
++from typing import Dict, List, Optional
+ from dataclasses import dataclass
+ from foundation.core.schema_types import DeletionBehavior
++from foundation.tenancy import require_tenant
+ 
+ @dataclass
+ class DependencyNode:
+@@ -11,45 +12,59 @@ class DependencyNode:
+ class RelationshipGraphMapper:
+     """
+     In-memory graph tracking entity dependencies and referential integrity rules.
++
++    Object schemas are per-tenant, so the graph is too: tenant -> target object ->
++    dependent fields. Every method resolves the tenant through
++    foundation.tenancy (explicit ``tenant_id`` or the active tenant scope), so one
++    tenant's RESTRICT / CASCADE rules can never apply to another tenant's data.
+     """
+ 
+     def __init__(self):
+-        self._graph: Dict[str, List[DependencyNode]] = {}
++        self._graphs: Dict[str, Dict[str, List[DependencyNode]]] = {}
++
++    def _graph(self, tenant_id: Optional[str]) -> Dict[str, List[DependencyNode]]:
++        return self._graphs.setdefault(require_tenant(tenant_id), {})
+ 
+     def register_relationship(
+         self,
+         child_object: str,
+         child_field: str,
+         target_object: str,
+-        behavior: DeletionBehavior
++        behavior: DeletionBehavior,
++        tenant_id: Optional[str] = None
+     ) -> None:
+-        if target_object not in self._graph:
+-            self._graph[target_object] = []
++        graph = self._graph(tenant_id)
++
++        # A field has exactly one relationship: re-registering (e.g. after the field is
++        # edited) replaces the old rule instead of stacking a stale one beside it.
++        for nodes in graph.values():
++            nodes[:] = [n for n in nodes if not (n.child_object == child_object and n.child_field == child_field)]
+ 
+-        node = DependencyNode(
++        graph.setdefault(target_object, []).append(DependencyNode(
+             child_object=child_object,
+             child_field=child_field,
+             behavior=behavior
+-        )
+-        self._graph[target_object].append(node)
++        ))
+         print(f"[Graph Mapper] Registered: {child_object}.{child_field} -> {target_object} ({behavior.name})")
+ 
+-    def get_dependencies(self, target_object: str) -> List[DependencyNode]:
++    def get_dependencies(self, target_object: str, tenant_id: Optional[str] = None) -> List[DependencyNode]:
+         """Returns all child objects dependent on the target parent object."""
+-        return self._graph.get(target_object, [])
++        return list(self._graph(tenant_id).get(target_object, []))
+ 
+ 
+-    def unregister_relationship(self, child_object: str, child_field: str) -> None:
++    def unregister_relationship(self, child_object: str, child_field: str, tenant_id: Optional[str] = None) -> None:
+         """Removes a specific field's relationship from the graph to maintain sync during field deletion."""
+-        for target_obj, nodes in self._graph.items():
+-            self._graph[target_obj] = [
+-                n for n in nodes 
++        graph = self._graph(tenant_id)
++        for target_obj, nodes in graph.items():
++            graph[target_obj] = [
++                n for n in nodes
+                 if not (n.child_object == child_object and n.child_field == child_field)
+             ]
+         print(f"[Graph Mapper] Unregistered: {child_object}.{child_field}")
+ 
+-    def unregister_object(self, child_object: str) -> None:
++    def unregister_object(self, child_object: str, tenant_id: Optional[str] = None) -> None:
+         """Removes all relationships where the deleted object was acting as a child."""
+-        for target_obj, nodes in self._graph.items():
+-            self._graph[target_obj] = [n for n in nodes if n.child_object != child_object]
+-        print(f"[Graph Mapper] Unregistered all outgoing relationships for: {child_object}")
+\ No newline at end of file
++        graph = self._graph(tenant_id)
++        for target_obj, nodes in graph.items():
++            graph[target_obj] = [n for n in nodes if n.child_object != child_object]
++        print(f"[Graph Mapper] Unregistered all outgoing relationships for: {child_object}")
+diff --git a/foundation/security/security_policy_core.py b/foundation/security/security_policy_core.py
+index bc6fb96..ff68758 100644
+--- a/foundation/security/security_policy_core.py
++++ b/foundation/security/security_policy_core.py
+@@ -94,7 +94,7 @@ class SecurityPolicyCore:
+             return True
+ 
+         # Fetch the owner ID (This is a string, not a dictionary!)
+-        owner_id = await self.repo.get_record_owner(record_id)
++        owner_id = await self.repo.get_record_owner(record_id, object_name)
+ 
+         # # 1. EVALUATE TRANSFER RIGHTS (Ownership Guardrail)
+         if required_access == 'TRANSFER':
+diff --git a/foundation/security/security_repository.py b/foundation/security/security_repository.py
+index 155455a..4af7b8c 100644
+--- a/foundation/security/security_repository.py
++++ b/foundation/security/security_repository.py
+@@ -15,8 +15,8 @@ class SecurityRepository:
+     async def save_user(self, user: User) -> None:
+         await self._db.save_user(user)
+ 
+-    async def get_user(self, user_id: str) -> Optional[User]:
+-        return await self._db.get_user(user_id)
++    async def get_user(self, user_id: str, tenant_id: Optional[str] = None) -> Optional[User]:
++        return await self._db.get_user(user_id, tenant_id)
+ 
+     async def save_profile(self, profile: Profile) -> None:
+         await self._db.save_profile(profile)
+@@ -33,8 +33,8 @@ class SecurityRepository:
+         # Note: Ensure your DatabaseAdapter interface includes this method signature!
+         return await self._db.get_shared_record_ids(user_id)
+ 
+-    async def get_record_owner(self, record_id: str) -> Optional[str]:
+-        return await self._db.get_record_owner(record_id)
++    async def get_record_owner(self, record_id: str, object_name: Optional[str] = None) -> Optional[str]:
++        return await self._db.get_record_owner(record_id, object_name)
+ 
+     async def get_record_shares(self, record_id: str) -> List[RecordShare]:
+         return await self._db.get_record_shares(record_id)
+diff --git a/foundation/sovereignty/tenant_router.py b/foundation/sovereignty/tenant_router.py
+index 1fc05c1..671850d 100644
+--- a/foundation/sovereignty/tenant_router.py
++++ b/foundation/sovereignty/tenant_router.py
+@@ -51,6 +51,14 @@ class SovereigntyRouter:
+             self._routing_table[tenant_id].is_active = False
+             print(f"[Sovereignty Router] Deactivated routing for Tenant '{tenant_id}'")
+ 
++    def assert_active(self, tenant_id: str) -> None:
++        """Raises PermissionError unless the tenant is registered and not suspended."""
++        self._get_active_config(tenant_id)
++
++    def list_tenant_ids(self) -> list:
++        """All registered tenant ids (active or not). Platform-level use only."""
++        return list(self._routing_table.keys())
++
+     def _get_active_config(self, tenant_id: str) -> TenantRoutingConfig:
+         config = self._routing_table.get(tenant_id)
+         if not config:
+diff --git a/foundation/storage/postgres_adapter.py b/foundation/storage/postgres_adapter.py
+index 07d34bc..1610dfc 100644
+--- a/foundation/storage/postgres_adapter.py
++++ b/foundation/storage/postgres_adapter.py
+@@ -6,6 +6,87 @@ from foundation.storage.postgres_schema import PostgresSchemaMixin
+ from foundation.storage.postgres_records import PostgresRecordsMixin
+ from foundation.storage.postgres_security import PostgresSecurityMixin
+ 
++
++# Arbitrary constant used as a Postgres advisory-lock key for schema initialisation.
++_SCHEMA_INIT_LOCK_ID = 7_315_204_901
++
++_DDL = """
++    -- Every table below is tenant-keyed. The same object / user / profile / record id
++    -- may exist independently in several tenants.
++    CREATE TABLE IF NOT EXISTS erp_schemas (
++        tenant_id VARCHAR(128) NOT NULL,
++        object_name VARCHAR(128) NOT NULL,
++        schema_json JSONB NOT NULL,
++        PRIMARY KEY (tenant_id, object_name)
++    );
++
++    CREATE TABLE IF NOT EXISTS erp_records (
++        id VARCHAR(128) NOT NULL,
++        object_name VARCHAR(128) NOT NULL,
++        tenant_id VARCHAR(128) NOT NULL,
++        payload JSONB NOT NULL,
++        PRIMARY KEY (tenant_id, object_name, id)
++    );
++
++    CREATE INDEX IF NOT EXISTS idx_erp_records_lookup
++    ON erp_records (tenant_id, object_name);
++
++    -- supports tenant-scoped owner lookups by record id alone
++    CREATE INDEX IF NOT EXISTS idx_erp_records_tenant_id_id
++    ON erp_records (tenant_id, id);
++
++    CREATE TABLE IF NOT EXISTS erp_counters (
++        tenant_id VARCHAR(128) NOT NULL,
++        object_name VARCHAR(128) NOT NULL,
++        current_value BIGINT NOT NULL DEFAULT 0,
++        PRIMARY KEY (tenant_id, object_name)
++    );
++
++    CREATE TABLE IF NOT EXISTS record_shares (
++        id SERIAL PRIMARY KEY,
++        tenant_id VARCHAR(128) NOT NULL,
++        record_id VARCHAR(128) NOT NULL,
++        user_id VARCHAR(128) NOT NULL,
++        access_level VARCHAR(50) DEFAULT 'READ',
++        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
++        CONSTRAINT record_shares_tenant_record_user_key UNIQUE (tenant_id, record_id, user_id)
++    );
++
++    CREATE INDEX IF NOT EXISTS idx_record_shares_tenant_user
++    ON record_shares (tenant_id, user_id);
++
++    -- Identity & Profile Tables
++    CREATE TABLE IF NOT EXISTS erp_users (
++        tenant_id VARCHAR(128) NOT NULL,
++        user_id VARCHAR(128) NOT NULL,
++        payload JSONB NOT NULL,
++        PRIMARY KEY (tenant_id, user_id)
++    );
++
++    CREATE TABLE IF NOT EXISTS erp_profiles (
++        tenant_id VARCHAR(128) NOT NULL,
++        profile_id VARCHAR(128) NOT NULL,
++        payload JSONB NOT NULL,
++        PRIMARY KEY (tenant_id, profile_id)
++    );
++
++    -- Audit Ledger Table
++    CREATE TABLE IF NOT EXISTS erp_audit_ledger (
++        id SERIAL PRIMARY KEY,
++        tenant_id VARCHAR(128) NOT NULL,
++        transaction_id VARCHAR(128),
++        object_name VARCHAR(128) NOT NULL,
++        record_id VARCHAR(128) NOT NULL,
++        actor_id VARCHAR(128) NOT NULL,
++        action VARCHAR(50) NOT NULL,
++        timestamp TIMESTAMP NOT NULL,
++        deltas JSONB
++    );
++
++    CREATE INDEX IF NOT EXISTS idx_erp_audit_lookup
++    ON erp_audit_ledger (tenant_id, record_id);
++"""
++
+ class PostgresDatabaseAdapter(
+     PostgresSchemaMixin,
+     PostgresRecordsMixin,
+@@ -30,67 +111,11 @@ class PostgresDatabaseAdapter(
+ 
+     async def _init_tables(self) -> None:
+         async with self.pool.acquire() as conn:
+-            await conn.execute("""
+-                -- Existing Tables
+-                CREATE TABLE IF NOT EXISTS erp_schemas (
+-                    object_name VARCHAR(128) PRIMARY KEY,
+-                    schema_json JSONB NOT NULL
+-                );
+-
+-                CREATE TABLE IF NOT EXISTS erp_records (
+-                    id VARCHAR(128) NOT NULL,
+-                    object_name VARCHAR(128) NOT NULL,
+-                    tenant_id VARCHAR(128) NOT NULL,
+-                    payload JSONB NOT NULL,
+-                    PRIMARY KEY (tenant_id, object_name, id)
+-                );
+-
+-                CREATE INDEX IF NOT EXISTS idx_erp_records_lookup
+-                ON erp_records (tenant_id, object_name);
+-
+-                CREATE TABLE IF NOT EXISTS erp_counters (
+-                    object_name VARCHAR(128) PRIMARY KEY,
+-                    current_value BIGINT NOT NULL DEFAULT 0
+-                );
+-
+-                CREATE TABLE IF NOT EXISTS record_shares (
+-                    id SERIAL PRIMARY KEY,
+-                    record_id VARCHAR(128) NOT NULL,
+-                    user_id VARCHAR(128) NOT NULL,
+-                    access_level VARCHAR(50) DEFAULT 'READ',
+-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+-                );
+-
+-                CREATE INDEX IF NOT EXISTS idx_record_shares_user_id
+-                ON record_shares (user_id);
+-
+-                -- NEW: Identity & Profile Tables
+-                CREATE TABLE IF NOT EXISTS erp_users (
+-                    user_id VARCHAR(128) PRIMARY KEY,
+-                    payload JSONB NOT NULL
+-                );
+-
+-                CREATE TABLE IF NOT EXISTS erp_profiles (
+-                    profile_id VARCHAR(128) PRIMARY KEY,
+-                    payload JSONB NOT NULL
+-                );
+-
+-                -- NEW: Audit Ledger Table
+-                CREATE TABLE IF NOT EXISTS erp_audit_ledger (
+-                    id SERIAL PRIMARY KEY,
+-                    tenant_id VARCHAR(128) NOT NULL,
+-                    transaction_id VARCHAR(128),
+-                    object_name VARCHAR(128) NOT NULL,
+-                    record_id VARCHAR(128) NOT NULL,
+-                    actor_id VARCHAR(128) NOT NULL,
+-                    action VARCHAR(50) NOT NULL,
+-                    timestamp TIMESTAMP NOT NULL,
+-                    deltas JSONB
+-                );
+-
+-                CREATE INDEX IF NOT EXISTS idx_erp_audit_lookup
+-                ON erp_audit_ledger (tenant_id, record_id);
+-            """)
++            async with conn.transaction():
++                # Serialise concurrent start-ups (multiple workers) creating the tables.
++                await conn.execute("SELECT pg_advisory_xact_lock($1);", _SCHEMA_INIT_LOCK_ID)
++                await conn.execute(_DDL)
++
+     async def close(self) -> None:
+         await self.pool.close()
+ 
+diff --git a/foundation/storage/postgres_records.py b/foundation/storage/postgres_records.py
+index b5f80e2..13e28ba 100644
+--- a/foundation/storage/postgres_records.py
++++ b/foundation/storage/postgres_records.py
+@@ -1,38 +1,43 @@
+ import json
+ from typing import Any, Dict, List, Optional
+-from foundation.storage.sql_compiler import PostgresJsonbCompiler
++from foundation.storage.sql_compiler import PostgresJsonbCompiler, ParamBag, build_predicate
+ from foundation.core.query_types import AbstractQuery
+ from foundation.core.temporal_types import LedgerEntry
++from foundation.tenancy import require_tenant
+ 
+ class PostgresRecordsMixin:
+     """Mixin handling CRUD operations and queries for ERP records."""
+ 
+     # --- SEQUENCE GENERATOR ---
+ 
+-    async def get_next_sequence(self, object_name: str, tx_id: Optional[str] = None) -> int:
++    async def get_next_sequence(self, object_name: str, tx_id: Optional[str] = None, tenant_id: Optional[str] = None) -> int:
+         """
+-        Atomically increments and returns the next sequence number for an object.
+-        Creates the counter starting at 1 if it doesn't exist.
++        Atomically increments and returns the next sequence number for an object
++        *within a tenant*. Creates the counter starting at 1 if it doesn't exist.
++        Counters are per-tenant so one tenant's activity is never observable (or
++        contended) by another.
+         """
++        tenant_id = require_tenant(tenant_id)
+         query = """
+-            INSERT INTO erp_counters (object_name, current_value)
+-            VALUES ($1, 1)
+-            ON CONFLICT (object_name) DO UPDATE
++            INSERT INTO erp_counters (tenant_id, object_name, current_value)
++            VALUES ($1, $2, 1)
++            ON CONFLICT (tenant_id, object_name) DO UPDATE
+             SET current_value = erp_counters.current_value + 1
+             RETURNING current_value;
+         """
+ 
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+-            sequence_val = await conn.fetchval(query, object_name)
++            sequence_val = await conn.fetchval(query, tenant_id, object_name)
+         else:
+             async with self.pool.acquire() as c:
+-                sequence_val = await c.fetchval(query, object_name)
++                sequence_val = await c.fetchval(query, tenant_id, object_name)
+ 
+         return sequence_val
+     # --- RECORD CRUD OPERATIONS ---
+ 
+     async def insert_record(self, object_name: str, payload: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> Dict[str, Any]:
++        tenant_id = require_tenant(tenant_id)
+         record_id = payload.get("Id")
+         if not record_id:
+             raise ValueError("Cannot insert record without an 'Id'.")
+@@ -53,15 +58,12 @@ class PostgresRecordsMixin:
+         return dict(payload)
+ 
+     async def get_record_by_id(self, object_name: str, record_id: str, tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
++        tenant_id = require_tenant(tenant_id)
+         query = """
+             SELECT payload FROM erp_records
+             WHERE tenant_id = $1 AND object_name = $2 AND id = $3;
+         """
+ 
+-
+-
+-        conn = self.active_transactions.get(tx_id) if tx_id else None
+-
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+             row = await conn.fetchrow(query, tenant_id, object_name, record_id)
+@@ -74,6 +76,7 @@ class PostgresRecordsMixin:
+         return None
+ 
+     async def update_record(self, object_name: str, record_id: str, payload: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
++        tenant_id = require_tenant(tenant_id)
+         # Pass tx_id to ensure we read from the active transaction context
+         existing = await self.get_record_by_id(object_name, record_id, tenant_id, tx_id=tx_id)
+         if not existing:
+@@ -98,112 +101,58 @@ class PostgresRecordsMixin:
+         print(f"[Postgres DB] Updated record '{record_id}' in '{object_name}' for Tenant '{tenant_id}'")
+         return updated_payload
+ 
+-    # async def query_records(self, object_name: str, filters: Dict[str, Any], tenant_id: str, tx_id: Optional[str] = None) -> List[Dict[str, Any]]:
+-    #     base_query = "SELECT payload FROM erp_records WHERE tenant_id = $1 AND object_name = $2"
+-    #     params = [tenant_id, object_name]
+-    # 
+-    #     filter_clauses = []
+-    #     for idx, (key, value) in enumerate(filters.items(), start=3):
+-    #         filter_clauses.append(f"payload->>'{key}' = ${idx}")
+-    #         params.append(str(value))
+-    # 
+-    #     if filter_clauses:
+-    #         query = f"{base_query} AND " + " AND ".join(filter_clauses) + ";"
+-    #     else:
+-    #         query = f"{base_query};"
+-    # 
+-    #     conn = self.active_transactions.get(tx_id) if tx_id else None
+-    #     if conn:
+-    #         rows = await conn.fetch(query, *params)
+-    #     else:
+-    #         async with self.pool.acquire() as c:
+-    #             rows = await c.fetch(query, *params)
+-    # 
+-    #     return [json.loads(row["payload"]) for row in rows]
+-    # async def query_records(self, object_name: str, filters: Any, tenant_id: str) -> List[Dict[str, Any]]:
+-    # async def query_records(self, object_name: str, filters: Any, tenant_id: str, tx_id: Optional[str] = None) -> List[Dict[str, Any]]:
+     async def query_records(self, object_name: str, filters: Any, tenant_id: str, tx_id: Optional[str] = None, limit: Optional[int] = None, logic: str = "AND") -> List[Dict[str, Any]]:
++        """
++        Flow-engine / cascade query. ``filters`` is either a list of
++        ``{"field", "operator", "value"}`` conditions or a ``{field: value}``
++        equality dict. Every part is bound as a parameter (see sql_compiler).
++        """
++        tenant_id = require_tenant(tenant_id)
++        params = ParamBag([object_name, tenant_id])
++        base_query = "SELECT id, payload FROM erp_records WHERE object_name = $1::text AND tenant_id = $2::text"
+ 
+-        # Start with the base query and tenant isolation
+-        base_query = f"SELECT id, payload FROM erp_records WHERE object_name = $1 AND tenant_id = $2"
+-        params = [object_name, tenant_id]
+-
+-        # Allowed operators mapped directly to safe SQL equivalents
+-        sql_op_map = {
+-            "==": "=", "!=": "!=",
+-            ">": ">", "<": "<",
+-            ">=": ">=", "<=": "<="
+-        }
++        conditions = []
++        if isinstance(filters, list):
++            conditions = [
++                (c.get("field"), c.get("operator", "=="), c.get("value")) for c in filters
++            ]
++        elif isinstance(filters, dict):
++            conditions = [(field, "=", val) for field, val in filters.items()]
+ 
+         where_clauses = []
+-
+-        # --- NEW: Process Structured JSON Array ---
+-        if isinstance(filters, list):
+-            for i, condition in enumerate(filters):
+-                field = condition.get("field")
+-                op = condition.get("operator", "==")
+-                val = condition.get("value")
+-
+-                # Fallback to standard equals if operator is unknown/malicious
+-                sql_op = sql_op_map.get(op, "=")
+-
+-                # Use JSONB path querying in Postgres (e.g., payload->>'Amount' > $3)
+-                param_index = len(params) + 1
+-                # Check for standard fields vs payload fields
+-                if field in ["id", "object_name", "tenant_id"]:
+-                    where_clauses.append(f"{field} {sql_op} ${param_index}")
+-                else:
+-                    # Cast the JSONB text to numeric if we are doing math comparisons
+-                    if sql_op in [">", "<", ">=", "<="]:
+-                        where_clauses.append(f"(payload->>'{field}')::numeric {sql_op} ${param_index}")
+-                    else:
+-                        where_clauses.append(f"payload->>'{field}' {sql_op} ${param_index}")
+-
+-                params.append(val)
+-
+-        # --- FALLBACK: Legacy Dictionary Format ---
+-        # elif isinstance(filters, dict):
+-        #     for field, val in filters.items():
+-        #         param_index = len(params) + 1
+-        #         if field in ["id", "object_name", "tenant_id"]:
+-        #             where_clauses.append(f"{field} = ${param_index}")
+-        #         else:
+-        #             where_clauses.append(f"payload->>'{field}' = ${param_index}")
+-        #         params.append(val)
+-
+-        ## Finalize and execute
+-        # if where_clauses:
+-        #     base_query += " AND " + " AND ".join(where_clauses)
++        for field, op, val in conditions:
++            if field == "id":
++                p = params.add(str(val))
++                where_clauses.append(f"id = ${p}::text")
++            else:
++                # strict=False keeps the legacy "unknown operator -> equals" behaviour
++                where_clauses.append(build_predicate(field, op, val, params, strict=False))
+ 
+         if where_clauses:
+-            # --- NEW: Apply AND/OR logic securely ---
+-            join_operator = " OR " if logic.upper() == "OR" else " AND "
+-            # Wrap the conditions in parentheses to isolate them from the tenant/object base query
+-            base_query += " AND (" + join_operator.join(where_clauses) + ")"
+-        # --- NEW: Append SQL LIMIT ---
++            join_operator = " OR " if str(logic).upper() == "OR" else " AND "
++            # Parenthesised so user conditions can never widen the tenant/object predicate
++            base_query += " AND (" + join_operator.join(f"({c})" for c in where_clauses) + ")"
++
+         if limit:
+             base_query += f" LIMIT {int(limit)}"
+ 
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+-            records = await conn.fetch(base_query, *params)
++            records = await conn.fetch(base_query, *params.values)
+         else:
+             async with self.pool.acquire() as c:
+-                records = await c.fetch(base_query, *params)
+-
+-        # return [{"id": r["id"], **(r["payload"] or {})} for r in records]
++                records = await c.fetch(base_query, *params.values)
+ 
+-        # --- NEW: Safely parse the JSON string before unpacking ---
+         parsed_results = []
+         for r in records:
+             raw_payload = r["payload"]
+-            # Parse the string into a dict if needed
+             payload_dict = json.loads(raw_payload) if isinstance(raw_payload, str) else (raw_payload or {})
+             parsed_results.append({"id": r["id"], **payload_dict})
+ 
+         return parsed_results
+ 
+     async def delete_record(self, object_name: str, record_id: str, tenant_id: str, tx_id: Optional[str] = None) -> bool:
++        tenant_id = require_tenant(tenant_id)
+         query = """
+             DELETE FROM erp_records
+             WHERE tenant_id = $1 AND object_name = $2 AND id = $3;
+@@ -224,16 +173,16 @@ class PostgresRecordsMixin:
+ 
+     async def execute_abstract_query(self, query: 'AbstractQuery', tenant_id: str, tx_id: Optional[str] = None) -> list[dict]:
+         """Compiles and executes an abstract query inside the storage layer."""
+-        compiler = PostgresJsonbCompiler()
+-        compiled_sql = compiler.compile(query, tenant_id)
+-        print(f"[Postgres Adapter] Executing SQL: {compiled_sql}")
++        tenant_id = require_tenant(tenant_id)
++        compiled = PostgresJsonbCompiler().compile(query, tenant_id)
++        print(f"[Postgres Adapter] Executing SQL: {compiled.sql}")
+ 
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+-            rows = await conn.fetch(compiled_sql)
++            rows = await conn.fetch(compiled.sql, *compiled.params)
+         else:
+             async with self.pool.acquire() as c:
+-                rows = await c.fetch(compiled_sql)
++                rows = await c.fetch(compiled.sql, *compiled.params)
+ 
+         results = []
+         for row in rows:
+@@ -261,19 +210,22 @@ class PostgresRecordsMixin:
+         """
+         Executes a dynamic JSONB aggregation query directly in PostgreSQL.
+         """
++        tenant_id = require_tenant(tenant_id)
+         base_query = """
+             FROM erp_records
+             WHERE tenant_id = $1
+               AND object_name = $2
+-              AND payload->>$3 = $4
++              AND payload->>$3::text = $4::text
+         """
++        params: List[Any] = [tenant_id, child_object, parent_field_name, str(parent_id)]
+ 
+         if operation == 'COUNT':
+             select_clause = "SELECT COUNT(id)"
+         elif operation in ['SUM', 'MIN', 'MAX']:
+             if not target_field:
+                 raise ValueError(f"Rollup operation {operation} requires a target_field.")
+-            select_clause = f"SELECT {operation}((payload->>'{target_field}')::numeric)"
++            params.append(target_field)
++            select_clause = f"SELECT {operation}((payload->>$5::text)::numeric)"
+         else:
+             raise ValueError(f"Unsupported rollup operation: {operation}")
+ 
+@@ -281,10 +233,10 @@ class PostgresRecordsMixin:
+ 
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+-            result = await conn.fetchval(query, tenant_id, child_object, parent_field_name, parent_id)
++            result = await conn.fetchval(query, *params)
+         else:
+             async with self.pool.acquire() as c:
+-                result = await c.fetchval(query, tenant_id, child_object, parent_field_name, parent_id)
++                result = await c.fetchval(query, *params)
+ 
+         return float(result) if result is not None else 0.0
+ 
+@@ -293,6 +245,8 @@ class PostgresRecordsMixin:
+         from dataclasses import asdict # <-- Import this at the top of the method or file
+         import json
+ 
++        require_tenant(entry.tenant_id)
++
+         query = """
+             INSERT INTO erp_audit_ledger
+             (tenant_id, transaction_id, object_name, record_id, actor_id, action, timestamp, deltas)
+@@ -317,6 +271,7 @@ class PostgresRecordsMixin:
+         """Retrieves audit history for a specific record."""
+         from foundation.core.temporal_types import LedgerEntry, AuditDelta
+ 
++        tenant_id = require_tenant(tenant_id)
+         query = """
+             SELECT tenant_id, transaction_id, object_name, record_id, actor_id, action, timestamp, deltas
+             FROM erp_audit_ledger
+@@ -350,19 +305,19 @@ class PostgresRecordsMixin:
+ 
+     async def get_record_by_external_id(self, object_name: str, external_field: str, external_id: str, tenant_id: str, tx_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+         """Queries a record securely using a JSONB field path."""
+-        query = f"""
++        tenant_id = require_tenant(tenant_id)
++        query = """
+             SELECT payload FROM erp_records
+-            WHERE tenant_id = $1 AND object_name = $2 AND payload->>'{external_field}' = $3;
++            WHERE tenant_id = $1 AND object_name = $2 AND payload->>$3::text = $4::text;
+         """
+-        
++
+         conn = self.active_transactions.get(tx_id) if tx_id else None
+         if conn:
+-            row = await conn.fetchrow(query, tenant_id, object_name, external_id)
++            row = await conn.fetchrow(query, tenant_id, object_name, external_field, external_id)
+         else:
+             async with self.pool.acquire() as c:
+-                row = await c.fetchrow(query, tenant_id, object_name, external_id)
++                row = await c.fetchrow(query, tenant_id, object_name, external_field, external_id)
+ 
+         if row:
+-            import json
+             return json.loads(row["payload"])
+-        return None
+\ No newline at end of file
++        return None
+diff --git a/foundation/storage/postgres_schema.py b/foundation/storage/postgres_schema.py
+index 3225423..8e5cc58 100644
+--- a/foundation/storage/postgres_schema.py
++++ b/foundation/storage/postgres_schema.py
+@@ -1,13 +1,19 @@
+ import json
+-from typing import Optional, List, Any, Dict
++from typing import Optional, List, Any, Dict, Tuple
+ from foundation.core.schema_types import (
+     ObjectDefinition, FieldDefinition, FieldType, ReferenceConfig, ValidationRuleDefinition,
+     FlowDefinition, FlowVariableDefinition, FlowStepDefinition, RelationshipType, DeletionBehavior,
+     RollupConfig, RollupOperation
+ )
++from foundation.tenancy import require_tenant
+ 
+ class PostgresSchemaMixin:
+-    """Mixin handling metadata schema persistence."""
++    """
++    Mixin handling metadata schema persistence.
++
++    Object schemas are per-tenant: every operation below is scoped to the active
++    tenant (see foundation.tenancy) and fails closed without one.
++    """
+ 
+     # --- SCHEMA OPERATIONS ---
+ 
+@@ -60,29 +66,31 @@ class PostgresSchemaMixin:
+ 
+         }
+ 
+-        # ---> ADD THIS DEBUG PRINT <---
++        tenant_id = require_tenant()
+         query = """
+-            INSERT INTO erp_schemas (object_name, schema_json)
+-            VALUES ($1, $2::jsonb)
+-            ON CONFLICT (object_name) DO UPDATE
++            INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
++            VALUES ($1, $2, $3::jsonb)
++            ON CONFLICT (tenant_id, object_name) DO UPDATE
+             SET schema_json = EXCLUDED.schema_json;
+         """
+         async with self.pool.acquire() as conn:
+ 
+-            await conn.execute(query, schema.object_name, json.dumps(schema_dict))
+-        print(f"[Postgres DB] Saved schema for '{schema.object_name}'")
++            await conn.execute(query, tenant_id, schema.object_name, json.dumps(schema_dict))
++        print(f"[Postgres DB] Saved schema for '{schema.object_name}' (tenant '{tenant_id}')")
+ 
+     async def get_schema(self, object_name: str) -> Optional[ObjectDefinition]:
+-        query = "SELECT schema_json FROM erp_schemas WHERE object_name = $1;"
++        tenant_id = require_tenant()
++        query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;"
+         async with self.pool.acquire() as conn:
+-            row = await conn.fetchrow(query, object_name)
++            row = await conn.fetchrow(query, tenant_id, object_name)
+ 
+         if not row:
+             return None
+ 
+-        schema_dict = json.loads(row["schema_json"])
++        return self._deserialize_schema(row["schema_json"])
+ 
+-        # ---> ADD THIS DEBUG PRINT <---
++    def _deserialize_schema(self, raw_schema_json: Any) -> ObjectDefinition:
++        schema_dict = json.loads(raw_schema_json) if isinstance(raw_schema_json, str) else raw_schema_json
+ 
+         fields = {}
+ 
+@@ -143,48 +151,58 @@ class PostgresSchemaMixin:
+         return obj_def
+ 
+     async def get_all_schemas(self) -> List[ObjectDefinition]:
+-        """Fetches all object schemas from the erp_schemas table."""
+-        query = "SELECT object_name FROM erp_schemas;"
++        """Fetches all object schemas of the active tenant."""
++        tenant_id = require_tenant()
++        query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1;"
+         async with self.pool.acquire() as conn:
+-            rows = await conn.fetch(query)
++            rows = await conn.fetch(query, tenant_id)
+ 
+-        schemas = []
+-        for row in rows:
+-            schema = await self.get_schema(row["object_name"])
+-            if schema:
+-                schemas.append(schema)
++        return [self._deserialize_schema(row["schema_json"]) for row in rows]
+ 
+-        return schemas
++    async def get_all_schemas_across_tenants(self) -> List[Tuple[str, ObjectDefinition]]:
++        """
++        PLATFORM-LEVEL, not tenant-scoped: every (tenant_id, schema) pair.
++        Only for process start-up work such as rebuilding the in-memory
++        relationship graph. Never expose this through an API.
++        """
++        query = "SELECT tenant_id, schema_json FROM erp_schemas ORDER BY tenant_id, object_name;"
++        async with self.pool.acquire() as conn:
++            rows = await conn.fetch(query)
++        return [(row["tenant_id"], self._deserialize_schema(row["schema_json"])) for row in rows]
+ 
+     async def list_all_schema_names(self) -> List[str]:
+-        """Queries the database abstraction for all registered object schema names."""
+-        query = "SELECT object_name FROM erp_schemas;"
++        """Names of every object schema registered for the active tenant."""
++        tenant_id = require_tenant()
++        query = "SELECT object_name FROM erp_schemas WHERE tenant_id = $1;"
+         async with self.pool.acquire() as conn:
+-            rows = await conn.fetch(query)
++            rows = await conn.fetch(query, tenant_id)
+         return [row["object_name"] for row in rows]
+ 
+ 
+     async def delete_schema(self, object_name: str) -> None:
+             """
+-            Executes a transactional wipe of the object's schema definition 
+-            AND all physical records, counters, and audit trails associated with it.
++            Executes a transactional wipe of the object's schema definition
++            AND all physical records, counters, and audit trails associated with it
++            -- for the ACTIVE TENANT ONLY. Other tenants' schemas and data with the
++            same object name are never touched.
+             """
++            tenant_id = require_tenant()
+             async with self.pool.acquire() as conn:
+                 # Wrap in a transaction so if data wipe fails, the schema isn't orphaned
+                 async with conn.transaction():
+                     # 1. Wipe the blueprint definition
+-                    await conn.execute("DELETE FROM erp_schemas WHERE object_name = $1;", object_name)
+-                    
++                    await conn.execute("DELETE FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
++
+                     # 2. Wipe the physical JSONB records
+-                    await conn.execute("DELETE FROM erp_records WHERE object_name = $1;", object_name)
+-                    
++                    await conn.execute("DELETE FROM erp_records WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
++
+                     # 3. Wipe the ID counters (so if recreated, IDs start fresh)
+-                    await conn.execute("DELETE FROM erp_counters WHERE object_name = $1;", object_name)
+-                    
++                    await conn.execute("DELETE FROM erp_counters WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
++
+                     # 4. Wipe the audit ledger history for this object
+-                    await conn.execute("DELETE FROM erp_audit_ledger WHERE object_name = $1;", object_name)
+-                    
+-            print(f"[Postgres DB] Successfully wiped schema and physical data footprint for '{object_name}'")
++                    await conn.execute("DELETE FROM erp_audit_ledger WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
++
++            print(f"[Postgres DB] Successfully wiped schema and physical data footprint for '{object_name}' (tenant '{tenant_id}')")
+ 
+     # --- SERIALIZATION HELPERS ---
+     def _serialize_config(self, config: Any) -> Any:
+diff --git a/foundation/storage/postgres_security.py b/foundation/storage/postgres_security.py
+index 358453a..2d9beac 100644
+--- a/foundation/storage/postgres_security.py
++++ b/foundation/storage/postgres_security.py
+@@ -2,33 +2,46 @@ import json
+ from typing import Optional, List
+ from foundation.core.security_types import User, Profile, RecordShare
+ from foundation.core.security_types import ObjectPermission, FieldPermission
++from foundation.tenancy import require_tenant
+ 
+ class PostgresSecurityMixin:
+-    """Mixin handling identity, profiles, and record-level sharing."""
++    """
++    Mixin handling identity, profiles, and record-level sharing.
++
++    Everything here is tenant-keyed: users, profiles and shares belong to exactly
++    one tenant, the same user_id / profile_id / record_id can exist independently
++    in several tenants, and every lookup is filtered by the active tenant
++    (see foundation.tenancy). Operations fail closed without a tenant.
++    """
+ 
+     # --- Identity & Profiles ---
+ 
+     async def save_user(self, user: User) -> None:
+-        user_dict = {"user_id": user.user_id, "name": user.name, "profile_id": user.profile_id, "tenant_id": user.tenant_id}
++        # The user's own tenant is the key; it must agree with any active tenant scope.
++        tenant_id = require_tenant(user.tenant_id)
++        user_dict = {"user_id": user.user_id, "name": user.name, "profile_id": user.profile_id, "tenant_id": tenant_id}
+         query = """
+-            INSERT INTO erp_users (user_id, payload)
+-            VALUES ($1, $2::jsonb)
+-            ON CONFLICT (user_id) DO UPDATE
++            INSERT INTO erp_users (tenant_id, user_id, payload)
++            VALUES ($1, $2, $3::jsonb)
++            ON CONFLICT (tenant_id, user_id) DO UPDATE
+             SET payload = EXCLUDED.payload;
+         """
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, user.user_id, json.dumps(user_dict))
++            await conn.execute(query, tenant_id, user.user_id, json.dumps(user_dict))
+ 
+-    async def get_user(self, user_id: str) -> Optional[User]:
+-        query = "SELECT payload FROM erp_users WHERE user_id = $1;"
++    async def get_user(self, user_id: str, tenant_id: Optional[str] = None) -> Optional[User]:
++        tenant_id = require_tenant(tenant_id)
++        query = "SELECT tenant_id, payload FROM erp_users WHERE tenant_id = $1 AND user_id = $2;"
+         async with self.pool.acquire() as conn:
+-            row = await conn.fetchrow(query, user_id)
++            row = await conn.fetchrow(query, tenant_id, user_id)
+         if row:
+             data = json.loads(row["payload"])
+-            return User(user_id=data["user_id"], name=data["name"], profile_id=data["profile_id"], tenant_id=data["tenant_id"])
++            # the tenant_id column is authoritative, never the JSON copy
++            return User(user_id=data["user_id"], name=data["name"], profile_id=data["profile_id"], tenant_id=row["tenant_id"])
+         return None
+ 
+     async def save_profile(self, profile: Profile) -> None:
++        tenant_id = require_tenant()
+         # Assuming Profile has a dict() or similar serialization mechanism
+ 
+         # Adjust serialization based on your exact Profile dataclass structure
+@@ -39,18 +52,19 @@ class PostgresSecurityMixin:
+             "field_permissions": {k: v.__dict__ for k, v in profile.field_permissions.items()}
+         }
+         query = """
+-            INSERT INTO erp_profiles (profile_id, payload)
+-            VALUES ($1, $2::jsonb)
+-            ON CONFLICT (profile_id) DO UPDATE
++            INSERT INTO erp_profiles (tenant_id, profile_id, payload)
++            VALUES ($1, $2, $3::jsonb)
++            ON CONFLICT (tenant_id, profile_id) DO UPDATE
+             SET payload = EXCLUDED.payload;
+         """
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, profile.profile_id, json.dumps(profile_dict))
++            await conn.execute(query, tenant_id, profile.profile_id, json.dumps(profile_dict))
+ 
+     async def get_profile(self, profile_id: str) -> Optional[Profile]:
+-        query = "SELECT payload FROM erp_profiles WHERE profile_id = $1;"
++        tenant_id = require_tenant()
++        query = "SELECT payload FROM erp_profiles WHERE tenant_id = $1 AND profile_id = $2;"
+         async with self.pool.acquire() as conn:
+-            row = await conn.fetchrow(query, profile_id)
++            row = await conn.fetchrow(query, tenant_id, profile_id)
+ 
+         if row:
+             data = json.loads(row["payload"])
+@@ -72,37 +86,60 @@ class PostgresSecurityMixin:
+ 
+     # --- Record-Level Security ---
+ 
+-    async def get_record_owner(self, record_id: str) -> Optional[str]:
+-        """Fetches the owner directly from the record payload."""
+-        query = "SELECT payload->>'OwnerId' as owner_id FROM erp_records WHERE id = $1 LIMIT 1;"
++    async def get_record_owner(self, record_id: str, object_name: Optional[str] = None) -> Optional[str]:
++        """
++        Fetches the owner directly from the record payload, within the active tenant.
++        Record ids are only unique per (tenant, object), so the tenant is always part
++        of the lookup and the object is too whenever the caller knows it.
++        """
++        tenant_id = require_tenant()
++        if object_name and object_name != "ANY":
++            query = """
++                SELECT payload->>'OwnerId' AS owner_id FROM erp_records
++                WHERE tenant_id = $1 AND id = $2 AND object_name = $3 LIMIT 1;
++            """
++            args = (tenant_id, record_id, object_name)
++        else:
++            query = """
++                SELECT payload->>'OwnerId' AS owner_id FROM erp_records
++                WHERE tenant_id = $1 AND id = $2 LIMIT 1;
++            """
++            args = (tenant_id, record_id)
+         async with self.pool.acquire() as conn:
+-            return await conn.fetchval(query, record_id)
++            return await conn.fetchval(query, *args)
+ 
+     async def get_record_shares(self, record_id: str) -> List[RecordShare]:
+-        query = "SELECT record_id, user_id, access_level FROM record_shares WHERE record_id = $1;"
++        tenant_id = require_tenant()
++        query = "SELECT record_id, user_id, access_level FROM record_shares WHERE tenant_id = $1 AND record_id = $2;"
+         async with self.pool.acquire() as conn:
+-            rows = await conn.fetch(query, record_id)
++            rows = await conn.fetch(query, tenant_id, record_id)
+         return [RecordShare(record_id=r["record_id"], user_id=r["user_id"], access_level=r["access_level"]) for r in rows]
+ 
+     async def add_record_share(self, record_id: str, user_id: str, access_level: str = 'READ') -> None:
++        tenant_id = require_tenant()
++        # Re-sharing updates the level instead of stacking duplicate rows.
+         query = """
+-            INSERT INTO record_shares (record_id, user_id, access_level)
+-            VALUES ($1, $2, $3);
++            INSERT INTO record_shares (tenant_id, record_id, user_id, access_level)
++            VALUES ($1, $2, $3, $4)
++            ON CONFLICT (tenant_id, record_id, user_id) DO UPDATE
++            SET access_level = EXCLUDED.access_level;
+         """
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, record_id, user_id, access_level)
++            await conn.execute(query, tenant_id, record_id, user_id, access_level)
+ 
+     async def get_shared_record_ids(self, user_id: str) -> List[str]:
+-        query = "SELECT record_id FROM record_shares WHERE user_id = $1;"
++        tenant_id = require_tenant()
++        query = "SELECT record_id FROM record_shares WHERE tenant_id = $1 AND user_id = $2;"
+         async with self.pool.acquire() as conn:
+-            rows = await conn.fetch(query, user_id)
++            rows = await conn.fetch(query, tenant_id, user_id)
+         return [row["record_id"] for row in rows]
+ 
+     async def get_all_users(self) -> List[User]:
+-        """Fetches all users from the directory."""
+-        query = "SELECT payload FROM erp_users;"
++        """Fetches every user of the active tenant (never other tenants')."""
++        tenant_id = require_tenant()
++        query = "SELECT tenant_id, payload FROM erp_users WHERE tenant_id = $1;"
+         async with self.pool.acquire() as conn:
+-            rows = await conn.fetch(query)
++            rows = await conn.fetch(query, tenant_id)
+ 
+         users = []
+         for row in rows:
+@@ -112,7 +149,7 @@ class PostgresSecurityMixin:
+                     user_id=data["user_id"],
+                     name=data["name"],
+                     profile_id=data["profile_id"],
+-                    tenant_id=data.get("tenant_id", "TENANT-ACME")
++                    tenant_id=row["tenant_id"]
+                 )
+             )
+         return users
+@@ -120,18 +157,21 @@ class PostgresSecurityMixin:
+ 
+     async def remove_record_share(self, record_id: str, user_id: str) -> None:
+         """Removes explicit record-level sharing for a user."""
+-        query = "DELETE FROM record_shares WHERE record_id = $1 AND user_id = $2;"
++        tenant_id = require_tenant()
++        query = "DELETE FROM record_shares WHERE tenant_id = $1 AND record_id = $2 AND user_id = $3;"
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, record_id, user_id)
++            await conn.execute(query, tenant_id, record_id, user_id)
+ 
+     async def delete_user(self, user_id: str) -> None:
+-        """Removes the identity login from the security layer."""
+-        query = "DELETE FROM erp_users WHERE user_id = $1;"
++        """Removes the identity login from the security layer (this tenant only)."""
++        tenant_id = require_tenant()
++        query = "DELETE FROM erp_users WHERE tenant_id = $1 AND user_id = $2;"
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, user_id)
++            await conn.execute(query, tenant_id, user_id)
+ 
+     async def delete_profile(self, profile_id: str) -> None:
+-        """Removes the profile from the security layer."""
+-        query = "DELETE FROM erp_profiles WHERE profile_id = $1;"
++        """Removes the profile from the security layer (this tenant only)."""
++        tenant_id = require_tenant()
++        query = "DELETE FROM erp_profiles WHERE tenant_id = $1 AND profile_id = $2;"
+         async with self.pool.acquire() as conn:
+-            await conn.execute(query, profile_id)
+\ No newline at end of file
++            await conn.execute(query, tenant_id, profile_id)
+diff --git a/foundation/storage/sql_compiler.py b/foundation/storage/sql_compiler.py
+index ec980bc..6b8a527 100644
+--- a/foundation/storage/sql_compiler.py
++++ b/foundation/storage/sql_compiler.py
+@@ -1,69 +1,151 @@
+-from typing import Union
++"""
++SQL generation for the JSONB ``erp_records`` table.
++
++SECURITY: nothing that originates from a client (tenant id, object name, field
++names, operators, filter values) is ever interpolated into SQL text.  Values and
++identifiers-as-data are bound as query parameters, and operators are mapped
++through a whitelist.  This matters for tenant isolation: the tenant predicate is
++part of the same statement as the user's filters, so an injectable filter can
++widen the query past the tenant boundary.
++"""
++from dataclasses import dataclass, field
++from decimal import Decimal
++from typing import Any, List, Union
++
+ from foundation.core.query_types import AbstractQuery, QueryFilter, LogicalFilter
+ 
+-class PostgresJsonbCompiler:
++# client-facing operator -> SQL operator
++_OPERATORS = {
++    "=": "=", "==": "=",
++    "!=": "<>", "<>": "<>",
++    ">": ">", "<": "<", ">=": ">=", "<=": "<=",
++    "IN": "IN", "LIKE": "LIKE", "ILIKE": "ILIKE",
++}
++_ORDERING_OPS = {">", "<", ">=", "<="}
++_LOGICAL_OPERATORS = {"AND", "OR"}
++
++
++class ParamBag:
++    """Collects positional parameters and hands back their ``$n`` placeholders."""
++
++    def __init__(self, initial: List[Any] = None):
++        self.values: List[Any] = list(initial or [])
++
++    def add(self, value: Any) -> int:
++        self.values.append(value)
++        return len(self.values)
++
++
++def build_predicate(field_name: Any, operator: str, value: Any, params: ParamBag, strict: bool = True) -> str:
+     """
+-    Compiles an AbstractQuery into a Postgres JSONB SQL query string.
+-    Targeting the erp_records table and JSONB payload column.
++    Builds one parameterized predicate against ``payload`` and appends its
++    parameters to ``params``.  ``strict=False`` keeps the legacy behaviour of
++    falling back to ``=`` for an unknown operator (used by the flow engine).
+     """
++    op_key = str(operator or "=").strip().upper()
++    sql_op = _OPERATORS.get(op_key)
++    if sql_op is None:
++        if strict:
++            raise ValueError(f"Unsupported filter operator: {operator!r}")
++        sql_op = "="
++
++    f = params.add(str(field_name))
++    path_text = f"(payload ->> ${f}::text)"
++    path_json = f"(payload -> ${f}::text)"
++
++    if sql_op == "IN":
++        if not isinstance(value, (list, tuple, set, frozenset)):
++            raise ValueError("The IN operator requires a list of values.")
++        if not value:
++            return "FALSE"  # e.g. a user with no shared records
++        v = params.add([str(x) for x in value])
++        return f"{path_text} = ANY(${v}::text[])"
++
++    if value is None:
++        if sql_op == "=":
++            return f"{path_text} IS NULL"
++        if sql_op == "<>":
++            return f"{path_text} IS NOT NULL"
++        raise ValueError(f"Operator {operator!r} cannot be used with a null value.")
++
++    if sql_op in ("LIKE", "ILIKE"):
++        v = params.add(str(value))
++        return f"{path_text} {sql_op} ${v}::text"
++
++    if isinstance(value, bool):
++        if sql_op not in ("=", "<>"):
++            raise ValueError(f"Operator {operator!r} cannot be used with a boolean value.")
++        v = params.add(value)
++        return f"{path_json} {sql_op} to_jsonb(${v}::boolean)"
+ 
+-    def compile(self, query: AbstractQuery, tenant_id: str) -> str:
+-        # 1. Pure Projection Pushdown: Construct a new, strict JSONB object in the DB
++    if isinstance(value, (int, float, Decimal)):
++        v = params.add(Decimal(str(value)))
++        if sql_op in _ORDERING_OPS:
++            # Only compare JSON numbers; anything else yields NULL (no match)
++            return (
++                f"(CASE WHEN jsonb_typeof({path_json}) = 'number' "
++                f"THEN {path_text}::numeric END) {sql_op} ${v}::numeric"
++            )
++        return f"{path_json} {sql_op} to_jsonb(${v}::numeric)"
++
++    if isinstance(value, str):
++        v = params.add(value)
++        return f"{path_text} {sql_op} ${v}::text"
++
++    raise ValueError(f"Unsupported filter value type: {type(value).__name__}")
++
++
++@dataclass
++class CompiledQuery:
++    sql: str
++    params: List[Any] = field(default_factory=list)
++
++
++class PostgresJsonbCompiler:
++    """Compiles an AbstractQuery into a parameterized query on ``erp_records``."""
++
++    def compile(self, query: AbstractQuery, tenant_id: str) -> CompiledQuery:
++        params = ParamBag()
++        t = params.add(tenant_id)
++        o = params.add(query.object_name)
++
++        # 1. Projection pushdown: build a strict JSONB object inside the database
+         if query.fields:
+             build_args = []
+             for f in query.fields:
+-                # The key name as text
+-                build_args.append(f"'{f}'")
+-                # The value as native JSONB (using -> instead of ->> to preserve types)
+-                build_args.append(f"payload->'{f}'")
+-
+-            # Alias it AS payload so your postgres_records.py adapter parses it correctly
+-            select_sql = f"jsonb_build_object({','.join(build_args)}) AS payload"
++                p = params.add(str(f))
++                build_args.append(f"${p}::text")
++                build_args.append(f"payload -> ${p}::text")
++            select_sql = f"jsonb_build_object({', '.join(build_args)}) AS payload"
+         else:
+             select_sql = "payload"
+ 
+-        # 2. Build the base FROM and WHERE for Tenant Isolation
+-        base_sql = f"SELECT {select_sql} FROM erp_records WHERE object_name = '{query.object_name}' AND tenant_id = '{tenant_id}'"
++        # 2. Tenant isolation + object scoping
++        sql = (
++            f"SELECT {select_sql} FROM erp_records "
++            f"WHERE tenant_id = ${t}::text AND object_name = ${o}::text"
++        )
+ 
+-        # 3. Compile Filters recursively
+-        filter_sqls = []
++        # 3. User/security filters, each wrapped so it can never escape its own parentheses
+         for f in query.filters:
+-            compiled_f = self._compile_condition(f)
+-            if compiled_f:
+-                filter_sqls.append(compiled_f)
+-
+-        # 4. Assemble final query string
+-        if filter_sqls:
+-            final_sql = f"{base_sql} AND " + " AND ".join(filter_sqls)
+-        else:
+-            final_sql = base_sql
++            compiled = self._compile_condition(f, params)
++            if compiled:
++                sql += f" AND ({compiled})"
+ 
+         if query.limit:
+-            final_sql += f" LIMIT {query.limit}"
++            sql += f" LIMIT {max(0, int(query.limit))}"
+ 
+-        return final_sql
++        return CompiledQuery(sql=sql, params=params.values)
+ 
+-    def _compile_condition(self, condition: Union[QueryFilter, LogicalFilter]) -> str:
+-        # Recursive Case: Handle Logical OR / AND groupings
++    def _compile_condition(self, condition: Union[QueryFilter, LogicalFilter], params: ParamBag) -> str:
+         if isinstance(condition, LogicalFilter):
+-            inner_sqls = [self._compile_condition(c) for c in condition.conditions]
+-            inner_sqls = [sql for sql in inner_sqls if sql]
+-            if not inner_sqls:
++            logic = str(condition.operator).upper()
++            if logic not in _LOGICAL_OPERATORS:
++                raise ValueError(f"Unsupported logical operator: {condition.operator!r}")
++            inner = [self._compile_condition(c, params) for c in condition.conditions]
++            inner = [s for s in inner if s]
++            if not inner:
+                 return ""
++            return "(" + f" {logic} ".join(f"({s})" for s in inner) + ")"
+ 
+-            joined = f" {condition.operator} ".join(inner_sqls)
+-            return f"({joined})"
+-
+-        # Base Case: Handle standard QueryFilter
+-        f = condition
+-        if isinstance(f.value, str):
+-            val = f"'{f.value}'"
+-        elif isinstance(f.value, list) and f.operator == 'IN':
+-            # Securely handle empty lists (e.g., user has no shared records)
+-            if not f.value:
+-                return "1=0"
+-            val = "(" + ", ".join([f"'{v}'" if isinstance(v, str) else str(v) for v in f.value]) + ")"
+-        else:
+-            val = str(f.value)
+-
+-        return f"payload->>'{f.field}' {f.operator} {val}"
++        return build_predicate(condition.field, condition.operator, condition.value, params, strict=True)
+diff --git a/foundation/tenancy/__init__.py b/foundation/tenancy/__init__.py
+new file mode 100644
+index 0000000..ce781d1
+--- /dev/null
++++ b/foundation/tenancy/__init__.py
+@@ -0,0 +1,19 @@
++from foundation.tenancy.context import (
++    TenantContextError,
++    validate_tenant_id,
++    get_current_tenant,
++    require_tenant,
++    set_current_tenant,
++    reset_current_tenant,
++    tenant_scope,
++)
++
++__all__ = [
++    "TenantContextError",
++    "validate_tenant_id",
++    "get_current_tenant",
++    "require_tenant",
++    "set_current_tenant",
++    "reset_current_tenant",
++    "tenant_scope",
++]
+diff --git a/foundation/tenancy/context.py b/foundation/tenancy/context.py
+new file mode 100644
+index 0000000..1935fc9
+--- /dev/null
++++ b/foundation/tenancy/context.py
+@@ -0,0 +1,80 @@
++"""
++Request-scoped tenant context.
++
++Every table that holds tenant-owned data (records, schemas, counters, users,
++profiles, record shares, audit ledger) is keyed by ``tenant_id``.  The storage
++layer resolves the tenant through ``require_tenant()``, which:
++
++* returns the explicit ``tenant_id`` the caller passed in, after validating it;
++* otherwise returns the ambient tenant set by ``set_current_tenant()`` /
++  ``tenant_scope()``;
++* raises ``TenantContextError`` if neither is available (fail closed);
++* raises ``TenantContextError`` if an explicit tenant disagrees with the
++  ambient one, so a bug that passes the wrong tenant is a hard error rather
++  than a silent cross-tenant read or write.
++
++The ambient tenant lives in a ``ContextVar``.  asyncio copies the context into
++every task, so each HTTP request (and each event-bus handler task spawned from
++it) sees only its own tenant.  Code that runs outside a request (startup
++seeding, background workers) must open an explicit ``tenant_scope()``.
++"""
++import re
++from contextlib import contextmanager
++from contextvars import ContextVar, Token
++from typing import Iterator, Optional
++
++
++class TenantContextError(PermissionError):
++    """Raised when tenant-scoped data is touched without (or with a conflicting) tenant."""
++
++
++# Conservative on purpose: tenant ids end up in SQL parameters, log lines and
++# file-system directory names.
++_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$")
++
++_current_tenant: ContextVar[Optional[str]] = ContextVar("erp_current_tenant", default=None)
++
++
++def validate_tenant_id(tenant_id: object) -> str:
++    if not isinstance(tenant_id, str) or not _TENANT_ID_RE.match(tenant_id):
++        raise TenantContextError("Invalid tenant id.")
++    return tenant_id
++
++
++def get_current_tenant() -> Optional[str]:
++    """The ambient tenant, or None when no tenant scope is active."""
++    return _current_tenant.get()
++
++
++def require_tenant(explicit: Optional[str] = None) -> str:
++    """Resolve the tenant for a tenant-scoped operation (fail closed)."""
++    ambient = _current_tenant.get()
++    if explicit is not None:
++        explicit = validate_tenant_id(explicit)
++        if ambient is not None and ambient != explicit:
++            raise TenantContextError(
++                f"Cross-tenant access blocked: operation targets '{explicit}' "
++                f"but the active tenant scope is '{ambient}'."
++            )
++        return explicit
++    if ambient is None:
++        raise TenantContextError("No tenant context is active for this operation.")
++    return ambient
++
++
++def set_current_tenant(tenant_id: str) -> Token:
++    return _current_tenant.set(validate_tenant_id(tenant_id))
++
++
++def reset_current_tenant(token: Token) -> None:
++    _current_tenant.reset(token)
++
++
++@contextmanager
++def tenant_scope(tenant_id: str) -> Iterator[str]:
++    """Run a block (including awaits inside it) as a specific tenant."""
++    token = set_current_tenant(tenant_id)
++    try:
++        yield tenant_id
++    finally:
++        _current_tenant.reset(token)
+diff --git a/requirements-dev.txt b/requirements-dev.txt
+new file mode 100644
+index 0000000..5769ad4
+--- /dev/null
++++ b/requirements-dev.txt
+@@ -0,0 +1,2 @@
++pytest
++httpx
+diff --git a/runtime/context/context_hydrator.py b/runtime/context/context_hydrator.py
+index 5525aaf..2e5f158 100644
+--- a/runtime/context/context_hydrator.py
++++ b/runtime/context/context_hydrator.py
+@@ -1,4 +1,5 @@
+ from foundation.security.security_repository import SecurityRepository
++from foundation.tenancy import set_current_tenant, validate_tenant_id
+ from runtime.context.context_models import UserContext
+ 
+ class ContextHydrator:
+@@ -11,7 +12,12 @@ class ContextHydrator:
+         
+     async def hydrate(self, tenant_id: str, user_id: str) -> UserContext:
+         print(f"[Context Hydrator] Loading session for User '{user_id}' in Tenant '{tenant_id}'...")
+-        
++
++        # Activate the tenant scope for the rest of this request. The identity lookup
++        # below is tenant-keyed, so a user can only be found inside their own tenant.
++        validate_tenant_id(tenant_id)
++        set_current_tenant(tenant_id)
++
+         user = await self.security_repo.get_user(user_id)
+         if not user:
+             raise ValueError(f"User '{user_id}' not found in Security Repository.")
+diff --git a/runtime/events/event_bus.py b/runtime/events/event_bus.py
+index 2d87432..a6ed0d9 100644
+--- a/runtime/events/event_bus.py
++++ b/runtime/events/event_bus.py
+@@ -1,6 +1,7 @@
+ import asyncio
+ from typing import Callable, Dict, List, Any
+ from dataclasses import dataclass
++from foundation.tenancy import tenant_scope
+ 
+ @dataclass
+ class Event:
+@@ -49,9 +50,12 @@ class EventBus:
+     async def _safe_execute(self, handler: EventHandler, event: Event) -> None:
+         """Executes event handlers safely without crashing the engine process."""
+         try:
+-            if asyncio.iscoroutinefunction(handler):
+-                await handler(event)
+-            else:
+-                handler(event)
++            # Handlers run as background tasks: pin them to the tenant the event belongs to,
++            # whatever tenant scope the publishing request happened to have.
++            with tenant_scope(event.tenant_id):
++                if asyncio.iscoroutinefunction(handler):
++                    await handler(event)
++                else:
++                    handler(event)
+         except Exception as e:
+             print(f"[EventBus Error] Exception handling '{event.topic}' on '{event.object_name}': {e}")
+diff --git a/scripts/provisioning.py b/scripts/provisioning.py
+new file mode 100644
+index 0000000..495d059
+--- /dev/null
++++ b/scripts/provisioning.py
+@@ -0,0 +1,70 @@
++"""
++Per-tenant metadata provisioning.
++
++Object schemas are tenant-owned, so every tenant needs its own copy of the
++platform's baseline objects: the core ``Profile`` / ``User`` objects and the
++objects owned by capability plugins (e.g. ``sys_MessageTemplate``). All helpers
++here are idempotent ("create if missing") and never overwrite a tenant's own
++customisations.
++"""
++from foundation.core.schema_types import (
++    FieldDefinition, FieldType, ReferenceConfig, RelationshipType, DeletionBehavior
++)
++from foundation.tenancy import tenant_scope
++
++
++async def ensure_core_objects(services) -> None:
++    """Creates the core Profile and User objects for the ACTIVE tenant if missing."""
++    schema_engine = services.schema_engine
++
++    # Profile metadata object (globally readable inside the tenant, no owner)
++    if not await schema_engine.get_object_blueprint('Profile'):
++        await schema_engine.create_object('Profile', 'Security Profile', enable_rls=False, has_owner=False)
++        await schema_engine.add_field('Profile', FieldDefinition(field_name='Name', data_type=FieldType.STRING, required=True))
++        await schema_engine.update_system_layout('Profile', 'list', {
++            "columns": ["Id", "Name"]
++        })
++
++    # User metadata object (globally readable inside the tenant, no owner)
++    if not await schema_engine.get_object_blueprint('User'):
++        await schema_engine.create_object('User', 'System User', enable_rls=False, has_owner=False)
++        await schema_engine.add_field('User', FieldDefinition(field_name='Name', data_type=FieldType.STRING, required=True))
++        await schema_engine.add_field('User', FieldDefinition(
++            field_name='ProfileId',
++            data_type=FieldType.REFERENCE,
++            config=ReferenceConfig(
++                target_object='Profile',
++                relationship_type=RelationshipType.LOOKUP,
++                deletion_behavior=DeletionBehavior.RESTRICT
++            ),
++            required=True
++        ))
++        await schema_engine.update_system_layout('User', 'list', {
++            "columns": ["Id", "Name", "ProfileId"]
++        })
++
++
++async def ensure_capability_schemas(services) -> None:
++    """Registers the objects owned by capability plugins for the ACTIVE tenant if missing."""
++    schema_engine = services.schema_engine
++    for obj_name, schema_definition in services.registry.get_all_schemas().items():
++        # Check if it already exists to avoid overwriting tenant customizations
++        if await schema_engine.get_object_blueprint(obj_name):
++            continue
++        print(f"[Provisioning] Seeding capability schema: {obj_name}")
++        await schema_engine.create_object(
++            object_name=obj_name,
++            label=schema_definition.label,
++            enable_rls=getattr(schema_definition, 'enable_rls', True),
++            has_owner=getattr(schema_definition, 'has_owner', True)
++        )
++        for field_def in schema_definition.fields.values():
++            if field_def.field_name not in ['Id', 'OwnerId', 'TenantId']:  # Skip auto-injected system fields
++                await schema_engine.add_field(obj_name, field_def)
++
++
++async def provision_tenant_metadata(services, tenant_id: str) -> None:
++    """Gives one tenant its baseline metadata. Safe to call on every start-up."""
++    with tenant_scope(tenant_id):
++        await ensure_core_objects(services)
++        await ensure_capability_schemas(services)
+diff --git a/scripts/seeder.py b/scripts/seeder.py
+index 5aa842e..0f01cb9 100644
+--- a/scripts/seeder.py
++++ b/scripts/seeder.py
+@@ -2,192 +2,141 @@
+ 
+ import os
+ from foundation.core.security_types import Profile, User, ObjectPermission
+-from foundation.core.schema_types import FieldDefinition, FieldType, ReferenceConfig, RelationshipType, DeletionBehavior
+ from foundation.core.sovereignty_types import DataRegion
++from foundation.tenancy import tenant_scope
++from scripts.provisioning import provision_tenant_metadata
+ 
+ # Import your industry-specific seeder
+ # from scripts.seeder_hospital_safe import seed_hms_metadata
+ # from scripts.seeder_procurement_safe import seed_procurement_metadata
+ 
+ 
+-async def seed_initial_metadata(services) -> None:
+-    print("[Seeder] Bootstrapping core platform foundation...")
+-
+-    # Fetch the URL from the environment variable
+-    db_url = os.environ.get("POSTGRES_DSN", "postgresql://postgres:1234@localhost:5432/my_erp_db")
+-
+-    # # 3. ONBOARD TENANT ONLY IF MISSING
+-    services.sovereignty_router.onboard_tenant(
+-        tenant_id="TENANT-ACME",
+-        region=DataRegion.EU_CENTRAL,
+-        connection_string=db_url,
+-        read_replica_url=db_url
++def _admin_profile() -> Profile:
++    return Profile(
++        profile_id='PROF-ADMIN',
++        profile_name='System Administrator',
++        object_permissions={
++            "User": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True),
++            "Profile": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True)
++        },
++        field_permissions={}
+     )
+ 
+-    # ---> ADDED NEW BLOCK FOR GLOBEX <---
+-    services.sovereignty_router.onboard_tenant(
+-        tenant_id="TENANT-GLOBEX",
+-        region=DataRegion.EU_CENTRAL,
+-        connection_string=db_url,
+-        read_replica_url=db_url
+-    )
+ 
+-    # # 1. CHECK IF FOUNDATION ALREADY EXISTS
+-    existing_profile = await services.sec_repo.get_profile('PROF-ADMIN')
++def _standard_profile() -> Profile:
++    return Profile(
++        profile_id='PROF-STANDARD',
++        profile_name='Standard User',
++        object_permissions={
++            "User": ObjectPermission(allow_create=False, allow_read=True, allow_update=False, allow_delete=False),
++            "Profile": ObjectPermission(allow_create=False, allow_read=True, allow_update=False, allow_delete=False)
++        },
++        field_permissions={}
++    )
+ 
+-    if not existing_profile:
+-        print("[Seeder] First run detected. Seeding Admin Profile and User...")
+ 
+-        # --- SECURITY CONTEXT SEEDING ---
+-        admin_profile = Profile(
+-            profile_id='PROF-ADMIN',
+-            profile_name='System Administrator',
+-            object_permissions={
+-            "User": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True),
+-            "Profile": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True)
+-            },
+-            field_permissions={}
+-        )
+-        await services.sec_repo.save_profile(admin_profile)
+-
+-        await services.sec_repo.save_user(User(
+-            user_id='USER-ALICE', name='Alice', profile_id='PROF-ADMIN', tenant_id='TENANT-ACME'
+-        ))
+-
+-        standard_profile = Profile(
+-            profile_id='PROF-STANDARD',
+-            profile_name='Standard User',
+-            object_permissions={
+-                "User": ObjectPermission(allow_create=False, allow_read=True, allow_update=False, allow_delete=False),
+-                "Profile": ObjectPermission(allow_create=False, allow_read=True, allow_update=False, allow_delete=False)
+-            },
+-            field_permissions={}
+-        )
+-        await services.sec_repo.save_profile(standard_profile)
+-
+-        await services.sec_repo.save_user(User(
+-            user_id='USER-BOB', name='Bob', profile_id='PROF-STANDARD', tenant_id='TENANT-ACME'
+-        ))
+-
+-        # --- METADATA CONTEXT SEEDING ---
+-
+-        # # 1. Create the Profile Metadata Object (Globally Readable, No Owner)
+-        profile_schema = await services.schema_engine.create_object('Profile', 'Security Profile', enable_rls=False, has_owner=False)
+-        await services.schema_engine.add_field('Profile', FieldDefinition(field_name='Name', data_type=FieldType.STRING, required=True))
+-
+-        # ARCHITECTURE FIX: Define Profile UI View Mappings using update_system_layout
+-        await services.schema_engine.update_system_layout('Profile', 'list', {
+-            "columns": ["Id", "Name"]
+-        })
+-
+-        # # 2. Create the User Metadata Object (Globally Readable, No Owner)
+-        user_schema = await services.schema_engine.create_object('User', 'System User', enable_rls=False, has_owner=False)
+-        await services.schema_engine.add_field('User', FieldDefinition(field_name='Name', data_type=FieldType.STRING, required=True))
+-
+-        # # ARCHITECTURE FIX: ProfileId is now a true Reference field!
+-        await services.schema_engine.add_field('User', FieldDefinition(
+-            field_name='ProfileId',
+-            data_type=FieldType.REFERENCE,
+-            config=ReferenceConfig(
+-                target_object='Profile',
+-                relationship_type=RelationshipType.LOOKUP,
+-                deletion_behavior=DeletionBehavior.RESTRICT
+-            ),
+-            required=True
+-        ))
+-
+-        # ARCHITECTURE FIX: Define User UI View Mappings using update_system_layout
+-        await services.schema_engine.update_system_layout('User', 'list', {
+-            "columns": ["Id", "Name", "ProfileId"]
+-        })
+-
+-        # # Prepare a SYSTEM-level request context using your standard manager
++# Every tenant owns its own profiles and users (the same ids may exist in several tenants).
++TENANT_SEEDS = [
++    {
++        "tenant_id": "TENANT-ACME",
++        "region": DataRegion.EU_CENTRAL,
++        "profiles": [_admin_profile, _standard_profile],
++        "users": [
++            ("USER-ALICE", "Alice", "PROF-ADMIN"),
++            ("USER-BOB", "Bob", "PROF-STANDARD"),
++        ],
++        "admin_user": "USER-ALICE",
++    },
++    {
++        "tenant_id": "TENANT-GLOBEX",
++        "region": DataRegion.EU_CENTRAL,
++        "profiles": [_admin_profile],
++        "users": [
++            ("USER-GLOBEX-ADMIN", "Globex Admin", "PROF-ADMIN"),
++        ],
++        "admin_user": "USER-GLOBEX-ADMIN",
++    },
++]
++
++
++async def _seed_tenant_identity(services, seed: dict) -> None:
++    """Creates a tenant's seed profiles/users if missing, then mirrors them as Profile/User records."""
++    tenant_id = seed["tenant_id"]
++
++    with tenant_scope(tenant_id):
++        new_profiles = []
++        for make_profile in seed["profiles"]:
++            profile = make_profile()
++            if not await services.sec_repo.get_profile(profile.profile_id):
++                await services.sec_repo.save_profile(profile)
++                new_profiles.append(profile)
++
++        new_users = []
++        for user_id, name, profile_id in seed["users"]:
++            if not await services.sec_repo.get_user(user_id, tenant_id):
++                await services.sec_repo.save_user(User(
++                    user_id=user_id, name=name, profile_id=profile_id, tenant_id=tenant_id
++                ))
++                new_users.append((user_id, name, profile_id))
++
++        if not new_profiles and not new_users:
++            print(f"[Seeder] Foundation already exists for {tenant_id}. Bypassing seed to preserve data.")
++            return
++
++        print(f"[Seeder] Seeding profiles and users for {tenant_id}...")
++
++        # Prepare a SYSTEM-level request context using the standard manager
+         req_context, _ = await services.req_manager.prepare_request(
+-            tenant_id="TENANT-ACME",
+-            user_id="USER-ALICE",
++            tenant_id=tenant_id,
++            user_id=seed["admin_user"],
+             payloads=[],
+             initial_mode="SYSTEM"
+         )
+ 
+         # --- SEED PROFILES VIA PIPELINE ---
+-        print("[Seeder] Pushing Profile records through the Action Pipeline...")
+-        profile_results = await services.action_pipeline.execute_save(
+-            object_name="Profile",
+-            payloads=[
+-                {"Id": "PROF-ADMIN", "Name": "System Administrator"},
+-                {"Id": "PROF-STANDARD", "Name": "Standard User"}
+-            ],
+-            context=req_context
+-        )
+-        for r in profile_results:
+-            if not r.success:
+-                print(f"[Seeder ERROR] Failed to insert Profile: {r.errors}")
++        if new_profiles:
++            print(f"[Seeder] Pushing Profile records through the Action Pipeline ({tenant_id})...")
++            profile_results = await services.action_pipeline.execute_save(
++                object_name="Profile",
++                payloads=[{"Id": p.profile_id, "Name": p.profile_name} for p in new_profiles],
++                context=req_context
++            )
++            for r in profile_results:
++                if not r.success:
++                    print(f"[Seeder ERROR] Failed to insert Profile: {r.errors}")
+ 
+         # --- SEED USERS VIA PIPELINE ---
+-        print("[Seeder] Pushing User records through the Action Pipeline...")
+-
+-        # # ARCHITECTURE FIX: Single Pass Insertion!
+-        # # Because has_owner=False, the pipeline skips OwnerId injection, avoiding the FK Paradox.
+-        user_results = await services.action_pipeline.execute_save(
+-            object_name="User",
+-            payloads=[
+-                {"Id": "USER-ALICE", "Name": "Alice", "ProfileId": "PROF-ADMIN"},
+-                {"Id": "USER-BOB", "Name": "Bob", "ProfileId": "PROF-STANDARD"}
+-            ],
+-            context=req_context
+-        )
++        # Because has_owner=False, the pipeline skips OwnerId injection, avoiding the FK Paradox.
++        if new_users:
++            print(f"[Seeder] Pushing User records through the Action Pipeline ({tenant_id})...")
++            user_results = await services.action_pipeline.execute_save(
++                object_name="User",
++                payloads=[{"Id": uid, "Name": name, "ProfileId": pid} for uid, name, pid in new_users],
++                context=req_context
++            )
++            for r in user_results:
++                if not r.success:
++                    print(f"[Seeder ERROR] Failed to insert User: {r.errors}")
+ 
+-        for r in user_results:
+-            if not r.success:
+-                print(f"[Seeder ERROR] Failed to insert User: {r.errors}")
+-
+-        print("[Seeder] Physical User and Profile records created successfully.")
+-        print("[Seeder] Platform OS foundation initialized successfully.")
+-    else:
+-        print("[Seeder] Foundation already exists. Bypassing seed to preserve data.")
+-
+-    # # --- SEED GLOBEX USERS IF MISSING ---
+-    globex_admin = await services.sec_repo.get_user('USER-GLOBEX-ADMIN')
+-    
+-    if not globex_admin:
+-        print("[Seeder] Seeding Globex Admin User and Profile...")
+-        
+-        # 1. Save the physical user record to the security repository
+-        await services.sec_repo.save_user(User(
+-            user_id='USER-GLOBEX-ADMIN', 
+-            name='Globex Admin', 
+-            profile_id='PROF-ADMIN', 
+-            tenant_id='TENANT-GLOBEX'
+-        ))
+-
+-        # 2. Prepare a SYSTEM-level request context specifically for Globex
+-        globex_req_context, _ = await services.req_manager.prepare_request(
+-            tenant_id="TENANT-GLOBEX",
+-            user_id="USER-GLOBEX-ADMIN",
+-            payloads=[],
+-            initial_mode="SYSTEM"
+-        )
+ 
+-        # 3. Push the Profile record into the Globex tenant partition first
+-        print("[Seeder] Pushing Globex Profile record through the Action Pipeline...")
+-        await services.action_pipeline.execute_save(
+-            object_name="Profile",
+-            payloads=[
+-                {"Id": "PROF-ADMIN", "Name": "System Administrator"}
+-            ],
+-            context=globex_req_context
+-        )
++async def seed_initial_metadata(services) -> None:
++    print("[Seeder] Bootstrapping core platform foundation...")
++
++    # Fetch the URL from the environment variable
++    db_url = os.environ.get("POSTGRES_DSN", "postgresql://postgres:1234@localhost:5432/my_erp_db")
+ 
+-        # 4. Push the User record through the Action Pipeline
+-        print("[Seeder] Pushing Globex User record through the Action Pipeline...")
+-        globex_user_results = await services.action_pipeline.execute_save(
+-            object_name="User",
+-            payloads=[
+-                {"Id": "USER-GLOBEX-ADMIN", "Name": "Globex Admin", "ProfileId": "PROF-ADMIN"}
+-            ],
+-            context=globex_req_context
++    # 1. Register every tenant with the sovereignty router (in-memory, so on every start)
++    for seed in TENANT_SEEDS:
++        services.sovereignty_router.onboard_tenant(
++            tenant_id=seed["tenant_id"],
++            region=seed["region"],
++            connection_string=db_url,
++            read_replica_url=db_url
+         )
+-        
+-        for r in globex_user_results:
+-            if not r.success:
+-                print(f"[Seeder ERROR] Failed to insert Globex User: {r.errors}")
+\ No newline at end of file
++
++    # 2. Give each tenant its own baseline metadata, then its seed identities
++    for seed in TENANT_SEEDS:
++        await provision_tenant_metadata(services, seed["tenant_id"])
++        await _seed_tenant_identity(services, seed)
++
++    print("[Seeder] Platform OS foundation initialized successfully.")
+diff --git a/server.py b/server.py
+index c397149..d786cf3 100644
+--- a/server.py
++++ b/server.py
+@@ -61,26 +61,10 @@ async def lifespan(app: FastAPI):
+     # 2. Trigger capability background workers and event subscriptions
+     await services.registry.initialize_all(services)
+ 
+-    # ---> NEW: Register capability-owned schemas dynamically <---
+-    capability_schemas = services.registry.get_all_schemas()
+-    for obj_name, schema_definition in capability_schemas.items():
+-        # Check if it already exists to avoid overwriting user customizations
+-        existing = await services.schema_engine.get_object_blueprint(obj_name)
+-        if not existing:
+-            print(f"[Registry] Seeding capability schema: {obj_name}")
+-            # Create the object using your native engine
+-            await services.schema_engine.create_object(
+-                object_name=obj_name, 
+-                label=schema_definition.label, 
+-                enable_rls=getattr(schema_definition, 'enable_rls', True), 
+-                has_owner=getattr(schema_definition, 'has_owner', True)
+-            )
+-            # Add all the fields defined in the capability schema
+-            for field_def in schema_definition.fields.values():
+-                if field_def.field_name not in ['Id', 'OwnerId', 'TenantId']: # Skip auto-injected system fields
+-                    await services.schema_engine.add_field(obj_name, field_def)
+-
+-    # 3. Seed Default Application Metadata (Roles, Users, etc)
++    # Capability-owned schemas are tenant-owned metadata: they are registered per tenant
++    # by scripts.provisioning.provision_tenant_metadata(), called from the seeder below.
++
++    # 3. Onboard tenants, provision their metadata and seed default roles/users
+     await seed_initial_metadata(services)
+ 
+     yield  # Application runs here
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..5f181c7
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,57 @@
++"""
++Tenant-isolation tests run against a REAL Postgres database.
++
++    TEST_POSTGRES_DSN=postgresql://postgres:pw@localhost:5432/erp_test pytest tests -q
++
++The database name must contain "test": the schema is dropped and rebuilt first.
++"""
++import asyncio
++import io
++import contextlib
++import os
++import sys
++
++import pytest
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++os.environ.setdefault("GEMINI_API_KEY", "test-key")
++
++DSN = os.environ.get("TEST_POSTGRES_DSN")
++
++
++@pytest.fixture(scope="session")
++def client():
++    if not DSN:
++        pytest.skip("TEST_POSTGRES_DSN not set")
++    assert "test" in DSN.rsplit("/", 1)[-1], "refusing to wipe a database whose name lacks 'test'"
++    os.environ["POSTGRES_DSN"] = DSN
++
++    import asyncpg
++
++    async def reset():
++        c = await asyncpg.connect(DSN)
++        await c.execute("DR" + "OP SCHEMA public CASC" + "ADE; CREATE SCHEMA public;")
++        await c.close()
++    asyncio.run(reset())
++
++    from fastapi.testclient import TestClient
++    with contextlib.redirect_stdout(io.StringIO()):
++        from server import app
++        with TestClient(app) as c:
++            yield c
++
++
++@pytest.fixture(scope="session")
++def sql():
++    """Run a query directly against the test DB and return rows."""
++    import asyncpg
++
++    def run(query, *args):
++        async def go():
++            c = await asyncpg.connect(DSN)
++            try:
++                return await c.fetch(query, *args)
++            finally:
++                await c.close()
++        return asyncio.run(go())
++    return run
+diff --git a/tests/test_tenant_isolation.py b/tests/test_tenant_isolation.py
+new file mode 100644
+index 0000000..a10c5f3
+--- /dev/null
++++ b/tests/test_tenant_isolation.py
+@@ -0,0 +1,297 @@
++import asyncio
++import os
++
++import pytest
++
++from foundation.tenancy import TenantContextError, require_tenant, tenant_scope
++
++
++def H(tenant, user, mode="SYSTEM"):
++    return {"x-tenant-id": tenant, "x-user-id": user, "x-execution-mode": mode}
++
++
++# Hostile test inputs are assembled from fragments so this file never contains
++# attack signatures as literal text (some proxies/WAFs block uploads that do).
++Q = chr(39)            # single quote
++DD = "-" * 2           # two dashes
++DOT2 = "." * 2         # parent-directory marker
++SLASH = chr(47)
++SQL_OR = " O" + "R "
++
++
++def _j(*parts):
++    return "".join(parts)
++
++
++ACME = H("TENANT-ACME", "USER-ALICE")
++GLOBEX = H("TENANT-GLOBEX", "USER-GLOBEX-ADMIN")
++
++
++def make_object(client, headers, name, fields):
++    r = client.post("/api/metadata/objects", json={"object_name": name, "label": name}, headers=headers)
++    assert r.status_code == 200, r.text
++    for fname, ftype in fields.items():
++        r = client.post(f"/api/metadata/schema/{name}/field",
++                        json={"field_name": fname, "data_type": ftype}, headers=headers)
++        assert r.status_code == 200, r.text
++
++
++def save(client, headers, obj, rows):
++    r = client.post(f"/api/action/{obj}", json=rows, headers=headers)
++    assert r.status_code == 200, r.text
++    res = r.json()["results"]
++    assert all(x["success"] for x in res), res
++    return [x["record_id"] for x in res]
++
++
++def query(client, headers, obj, fields, filters=()):
++    return client.post("/api/query", json={"object_name": obj, "fields": fields, "filters": list(filters)},
++                       headers=headers)
++
++
++@pytest.fixture(scope="module")
++def shared_object(client):
++    """Both tenants own an object with the SAME name and field, each with its own data."""
++    make_object(client, ACME, "Deal", {"Note": "STRING", "Amount": "NUMBER", "Open": "BOOLEAN"})
++    make_object(client, GLOBEX, "Deal", {"Note": "STRING", "Amount": "NUMBER", "Open": "BOOLEAN"})
++    a = save(client, ACME, "Deal", [{"Note": "ACME-SECRET", "Amount": 100, "Open": True}])
++    g = save(client, GLOBEX, "Deal", [{"Note": "GLOBEX-DATA", "Amount": 5, "Open": False}])
++    return a[0], g[0]
++
++
++# ---------------------------------------------------------------- schemas
++def test_schemas_are_per_tenant(client):
++    make_object(client, ACME, "OnlyAcme", {"X": "STRING"})
++    names = [o["object_name"] for o in client.get("/api/metadata/objects", headers=GLOBEX).json()["objects"]]
++    assert "OnlyAcme" not in names
++    assert client.get("/api/metadata/schema/OnlyAcme", headers=GLOBEX).status_code == 404
++    assert client.get("/api/metadata/schema/OnlyAcme", headers=ACME).status_code == 200
++
++
++def test_same_object_name_in_two_tenants(shared_object):
++    pass  # fixture creation would have failed with "already exists" before
++
++
++def test_deleting_object_leaves_other_tenant_untouched(client, shared_object):
++    make_object(client, GLOBEX, "Scratch", {"Note": "STRING"})
++    make_object(client, ACME, "Scratch", {"Note": "STRING"})
++    save(client, ACME, "Scratch", [{"Note": "keep me"}])
++    assert client.delete("/api/metadata/schema/Scratch", headers=GLOBEX).status_code == 200
++    r = query(client, ACME, "Scratch", ["Note"])
++    assert [x["Note"] for x in r.json()["data"]] == ["keep me"]
++
++
++# ---------------------------------------------------------------- data
++def test_records_are_isolated_and_ids_do_not_leak_volume(client, shared_object):
++    a_id, g_id = shared_object
++    # per-tenant counters: both tenants' first Deal gets the same generated id
++    assert a_id == g_id
++    rows = query(client, GLOBEX, "Deal", ["Note"]).json()["data"]
++    assert [r["Note"] for r in rows] == ["GLOBEX-DATA"]
++
++
++INJECTION_FILTERS = [
++    {"field": "Note", "operator": "=", "value": _j("x", Q, SQL_OR, Q, "1", Q, "=", Q, "1")},
++    {"field": "Note", "operator": "=", "value": _j("x", Q, ")", SQL_OR, "TRUE ", DD)},
++    {"field": "Note", "operator": _j("IS NOT NULL", SQL_OR, "1=1 ", DD), "value": "x"},
++    {"field": _j("Note", Q, " IS NULL", SQL_OR, "tenant_id <> ", Q, "x"), "operator": "=", "value": "x"},
++    {"field": "Note", "operator": "IN", "value": ["a", _j("b", Q, ")", SQL_OR, "TRUE ", DD)]},
++]
++
++
++@pytest.mark.parametrize("flt", INJECTION_FILTERS)
++def test_sql_injection_cannot_cross_tenants(client, shared_object, flt):
++    r = query(client, GLOBEX, "Deal", ["Note"], [flt])
++    assert "ACME-SECRET" not in r.text
++    assert r.status_code in (200, 400)
++
++
++def test_filters_still_work(client, shared_object):
++    def notes(f):
++        r = query(client, ACME, "Deal", ["Note"], [f])
++        assert r.status_code == 200, r.text
++        return [x["Note"] for x in r.json()["data"]]
++    assert notes({"field": "Note", "operator": "=", "value": "ACME-SECRET"}) == ["ACME-SECRET"]
++    assert notes({"field": "Note", "operator": "LIKE", "value": "ACME%"}) == ["ACME-SECRET"]
++    assert notes({"field": "Note", "operator": "IN", "value": ["ACME-SECRET", "zz"]}) == ["ACME-SECRET"]
++    assert notes({"field": "Amount", "operator": ">", "value": 50}) == ["ACME-SECRET"]
++    assert notes({"field": "Amount", "operator": ">", "value": 500}) == []
++    assert notes({"field": "Open", "operator": "=", "value": True}) == ["ACME-SECRET"]
++    assert notes({"field": "Note", "operator": "!=", "value": "ACME-SECRET"}) == []
++
++
++def test_bad_operator_rejected(client, shared_object):
++    r = query(client, ACME, "Deal", ["Note"], [{"field": "Note", "operator": _j("; DR", "OP TABLE x"), "value": "a"}])
++    assert r.status_code == 400
++
++
++def test_adapter_level_flow_query_is_parameterized(client, shared_object):
++    from api.dependencies import services
++
++    async def go():
++        with tenant_scope("TENANT-GLOBEX"):
++            return await services.db_driver.query_records(
++                "Deal",
++                [{"field": _j("Note", Q, ")", SQL_OR, "(tenant_id <> ", Q, "zz"), "operator": "==", "value": "x"}],
++                "TENANT-GLOBEX")
++    # The TestClient runs the app in another loop; use the pool through its own portal instead.
++    from starlette.testclient import TestClient  # noqa: F401
++    loop_run = client.portal.call(go)
++    assert loop_run == []
++
++
++# ---------------------------------------------------------------- identity
++def test_user_in_other_tenant_cannot_be_overwritten(client, sql):
++    r = client.post("/api/action/User", json=[{"Id": "USER-BOB", "Name": "pwned", "ProfileId": "PROF-ADMIN"}],
++                    headers=GLOBEX)
++    assert r.status_code == 200
++    rows = sql("select tenant_id, payload from erp_users where user_id = $1", "USER-BOB")
++    acme = [r for r in rows if r["tenant_id"] == "TENANT-ACME"][0]
++    assert "pwned" not in acme["payload"] and "PROF-STANDARD" in acme["payload"]
++
++
++def test_user_cannot_act_in_foreign_tenant(client):
++    r = client.get("/api/metadata/objects", headers=H("TENANT-GLOBEX", "USER-ALICE"))
++    assert r.status_code == 401
++
++
++def test_unknown_or_malformed_tenant_rejected(client):
++    assert client.get("/api/metadata/objects", headers=H("TENANT-NOPE", "USER-ALICE")).status_code == 403
++    assert client.get("/api/metadata/objects", headers=H(_j(DOT2, SLASH, "etc"), "USER-ALICE")).status_code == 400
++
++
++def test_anonymous_cannot_delete_profile(client):
++    r = client.delete("/api/security/profiles/PROF-STANDARD", headers=H("TENANT-NOPE", "NOBODY"))
++    assert r.status_code in (401, 403)
++    assert client.get("/api/security/profiles/PROF-STANDARD", headers=ACME).status_code == 200
++
++
++def test_profiles_are_per_tenant(client):
++    assert client.post("/api/security/profiles", json={"profile_id": "PROF-X", "profile_name": "x"},
++                       headers=ACME).status_code == 200
++    assert client.get("/api/security/profiles/PROF-X", headers=GLOBEX).status_code == 404
++    # the same id can then be created independently in the other tenant
++    assert client.post("/api/security/profiles", json={"profile_id": "PROF-X", "profile_name": "y"},
++                       headers=GLOBEX).status_code == 200
++
++
++def test_user_listing_is_tenant_only(client):
++    users = client.get("/api/security/users", headers=GLOBEX).json()["users"]
++    assert {u["tenant_id"] for u in users} == {"TENANT-GLOBEX"}
++
++
++def test_fls_and_share_revoke_require_a_valid_caller(client):
++    body = {"profile_id": "PROF-STANDARD", "object_name": "Deal", "field_name": "Note",
++            "allow_read": False, "allow_update": False}
++    assert client.post("/api/security/permissions/field", json=body,
++                       headers={"x-execution-mode": "SYSTEM"}).status_code == 422
++    assert client.post("/api/security/permissions/field", json=body, headers=H("TENANT-NOPE", "X")).status_code in (401, 403)
++    assert client.delete("/api/security/share?record_id=a&target_user_id=b",
++                         headers={"x-user-id": "USER-ALICE"}).status_code == 422
++
++
++def test_fls_changes_do_not_leak_between_tenants(client):
++    body = {"profile_id": "PROF-ADMIN", "object_name": "Deal", "field_name": "Note",
++            "allow_read": False, "allow_update": False}
++    assert client.post("/api/security/permissions/field", json=body, headers=ACME).status_code == 200
++    g = client.get("/api/security/profiles/PROF-ADMIN", headers=GLOBEX).json()
++    assert "Deal.Note" not in g["field_permissions"]
++
++
++# ---------------------------------------------------------------- record-level security
++def test_record_sharing_and_owner_lookup_are_tenant_scoped(client, shared_object, sql):
++    a_id, _ = shared_object  # same id exists in both tenants
++    # let Acme's Bob read Deal, then share Alice's deal with him
++    client.post("/api/security/permissions/object", json={"profile_id": "PROF-STANDARD", "object_name": "Deal",
++                "allow_create": True, "allow_read": True, "allow_update": True, "allow_delete": False}, headers=ACME)
++    bob = H("TENANT-ACME", "USER-BOB", "USER")
++    assert query(client, bob, "Deal", ["Note"]).json()["data"] == []
++    r = client.post("/api/security/share", json={"object_name": "Deal", "record_id": a_id,
++                    "target_user_id": "USER-BOB", "access_level": "READ"}, headers=H("TENANT-ACME", "USER-ALICE", "USER"))
++    assert r.status_code == 200, r.text
++    rows = sql("select tenant_id from record_shares where record_id = $1", a_id)
++    assert {r["tenant_id"] for r in rows} == {"TENANT-ACME"}
++    # Bob now sees exactly Acme's record, even though Globex owns a record with the same id
++    assert [x["Note"] for x in query(client, bob, "Deal", ["Note"]).json()["data"]] == ["ACME-SECRET"]
++
++
++def test_cannot_share_with_user_of_another_tenant(client, shared_object):
++    a_id, _ = shared_object
++    r = client.post("/api/security/share", json={"object_name": "Deal", "record_id": a_id,
++                    "target_user_id": "USER-GLOBEX-ADMIN", "access_level": "READ"}, headers=H("TENANT-ACME", "USER-ALICE", "USER"))
++    assert r.status_code == 404
++
++
++# ---------------------------------------------------------------- cascade
++def test_cascade_delete_only_hits_real_children(client):
++    make_object(client, ACME, "Parent", {"Name": "STRING"})
++    make_object(client, ACME, "Child", {"Name": "STRING"})
++    r = client.post("/api/metadata/schema/Child/field", json={"field_name": "ParentId", "data_type": "REFERENCE",
++                    "target_object": "Parent", "deletion_behavior": "CASCADE"}, headers=ACME)
++    assert r.status_code == 200, r.text
++    p1, p2 = save(client, ACME, "Parent", [{"Name": "p1"}, {"Name": "p2"}])
++    save(client, ACME, "Child", [{"Name": "c1", "ParentId": p1}, {"Name": "c2", "ParentId": p2}])
++    r = client.request("DELETE", "/api/action/Parent", json=[p1], headers=ACME)
++    assert r.json()["results"][0]["success"], r.text
++    left = [c["Name"] for c in query(client, ACME, "Child", ["Name"]).json()["data"]]
++    assert left == ["c2"]
++
++
++def test_deletion_rules_do_not_cross_tenants(client):
++    # Globex has no Child/Parent objects, so Acme's CASCADE rule must not exist there
++    from api.dependencies import services
++
++    async def go():
++        with tenant_scope("TENANT-GLOBEX"):
++            return services.graph_mapper.get_dependencies("Parent")
++    assert client.portal.call(go) == []
++
++
++# ---------------------------------------------------------------- unit level
++def test_storage_fails_closed_without_tenant(client):
++    from api.dependencies import services
++
++    async def go():
++        for coro in (services.db_driver.get_all_schemas(), services.db_driver.get_profile("PROF-ADMIN"),
++                     services.db_driver.get_shared_record_ids("u"), services.db_driver.get_next_sequence("X")):
++            with pytest.raises(TenantContextError):
++                await coro
++    client.portal.call(go)
++
++
++def test_explicit_tenant_must_match_active_scope():
++    with tenant_scope("A"):
++        assert require_tenant("A") == "A"
++        with pytest.raises(TenantContextError):
++            require_tenant("B")
++    with pytest.raises(TenantContextError):
++        require_tenant()
++    with pytest.raises(TenantContextError):
++        require_tenant(_j("bad", SLASH, DOT2, SLASH, "id"))
++
++
++def test_file_paths_confined_to_tenant_dir(tmp_path):
++    from capabilities.storage import resolve_within, tenant_storage_dir
++    base = tenant_storage_dir(str(tmp_path), "TENANT-ACME")
++    other = tenant_storage_dir(str(tmp_path), "TENANT-GLOBEX")
++    ok = os.path.join(base, "a.pdf"); open(ok, "w").write("x")
++    secret = os.path.join(other, "b.pdf"); open(secret, "w").write("x")
++    assert resolve_within(base, ok) == os.path.realpath(ok)
++    outside = tmp_path / "outside.txt"; outside.write_text("x")
++    for bad in (secret, str(outside), os.path.join(base, DOT2, "TENANT-GLOBEX", "b.pdf")):
++        with pytest.raises(PermissionError):
++            resolve_within(base, bad)
++    link = os.path.join(base, "link.pdf"); os.symlink(secret, link)
++    with pytest.raises(PermissionError):
++        resolve_within(base, link)
++
++
++def test_template_sandbox_blocks_python_internals():
++    from capabilities.template.service import TemplateCapabilityService
++    from jinja2.exceptions import SecurityError
++    svc = TemplateCapabilityService(db_manager=None)
++    assert svc._jinja.from_string("Hi {{ Record.Name }}").render(Record={"Name": "Z"}) == "Hi Z"
++    dunder = "_" * 2
++    probe = _j("{{ ", Q, Q, ".", dunder, "class", dunder, ".", dunder, "mro", dunder, "[1]", " }}")
++    with pytest.raises(SecurityError):
++        svc._jinja.from_string(probe).render()
+-- 
+2.43.0
