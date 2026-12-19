@@ -69,6 +69,10 @@ class ObjectPermissionRequest(BaseModel):
     allow_read: bool = False
     allow_update: bool = False
     allow_delete: bool = False
+    # Record-level overrides. Leave them out (None) to keep whatever the profile already has,
+    # so editing plain CRUD rights never silently switches an override off.
+    allow_view_all: Optional[bool] = None     # read every record of this object, not just own/shared ones
+    allow_modify_all: Optional[bool] = None   # edit/delete/share every record (implies view all)
 
 
 # @router.post("/permissions/object")
@@ -83,22 +87,18 @@ async def update_object_permissions(
 ):
     """Admin endpoint to modify Object-Level Security for a specific profile."""
     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
-    # # 1. Fetch the existing profile
-    profile = await services.sec_repo.get_profile(req.profile_id)
-    if not profile:
-        raise HTTPException(status_code=404, detail=f"Profile '{req.profile_id}' not found.")
-
-    # # 2. Update the permissions for the specific object
-    profile.object_permissions[req.object_name] = ObjectPermission(
-        allow_create=req.allow_create,
-        allow_read=req.allow_read,
-        allow_update=req.allow_update,
-
-        allow_delete=req.allow_delete
-    )
-
-    # # 3. Save the mutated profile back to the database
-    await services.sec_repo.save_profile(profile)
+    # The router only translates HTTP; the rules live in the Core domain service.
+    try:
+        await services.security_core.update_object_permission(
+            profile_id=req.profile_id, object_name=req.object_name,
+            allow_create=req.allow_create, allow_read=req.allow_read,
+            allow_update=req.allow_update, allow_delete=req.allow_delete,
+            allow_view_all=req.allow_view_all, allow_modify_all=req.allow_modify_all
+        )
+    except LookupError as err:
+        raise HTTPException(status_code=404, detail=str(err))
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err))
 
     return {
         "status": "success",

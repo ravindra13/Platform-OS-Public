@@ -16,8 +16,10 @@ def _admin_profile() -> Profile:
         profile_id='PROF-ADMIN',
         profile_name='System Administrator',
         object_permissions={
-            "User": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True),
-            "Profile": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True)
+            "User": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True,
+                                     allow_view_all=True, allow_modify_all=True),
+            "Profile": ObjectPermission(allow_create=True, allow_read=True, allow_update=True, allow_delete=True,
+                                        allow_view_all=True, allow_modify_all=True)
         },
         field_permissions={}
     )

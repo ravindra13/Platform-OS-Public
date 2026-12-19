@@ -1,7 +1,8 @@
 from typing import Literal
 from foundation.core.security_types import CrudAction, AccessLevel
 from foundation.security.security_repository import SecurityRepository
-from foundation.core.security_types import FieldPermission
+from foundation.core.security_types import FieldPermission, ObjectPermission
+from typing import Optional
 
 class SecurityPolicyCore:
     def __init__(self, repo: SecurityRepository):
@@ -67,20 +68,62 @@ class SecurityPolicyCore:
 
         await self.repo.save_profile(profile)
 
-    async def has_object_override(self, user_id: str, object_name: str, required_access: str) -> bool:
-        """O(1) Check for View All / Modify All bypass."""
-        user = await self.repo.get_user(user_id)
-        profile = await self.repo.get_profile(user.profile_id)
-        obj_perms = profile.object_permissions.get(object_name)
+    async def update_object_permission(
+        self, profile_id: str, object_name: str,
+        allow_create: bool, allow_read: bool, allow_update: bool, allow_delete: bool,
+        allow_view_all: Optional[bool] = None, allow_modify_all: Optional[bool] = None
+    ) -> None:
+        """
+        ADMIN: Sets Object-Level Security for a profile.
 
+        The View All / Modify All overrides are optional: when omitted, the profile's current values
+        are kept, so editing plain CRUD rights can never silently switch an override off. An override
+        only widens which RECORDS are reachable, so it needs the underlying right.
+        Raises LookupError for an unknown profile and ValueError for a rule violation.
+        """
+        profile = await self.repo.get_profile(profile_id)
+        if not profile:
+            raise LookupError(f"Profile '{profile_id}' not found.")
+
+        existing = profile.object_permissions.get(object_name)
+        view_all = allow_view_all if allow_view_all is not None else bool(existing and existing.allow_view_all)
+        modify_all = allow_modify_all if allow_modify_all is not None else bool(existing and existing.allow_modify_all)
+
+        if (view_all or modify_all) and not allow_read:
+            raise ValueError("View All / Modify All require the Read permission.")
+        if modify_all and not allow_update:
+            raise ValueError("Modify All requires the Update permission.")
+
+        profile.object_permissions[object_name] = ObjectPermission(
+            allow_create=allow_create, allow_read=allow_read,
+            allow_update=allow_update, allow_delete=allow_delete,
+            allow_view_all=view_all, allow_modify_all=modify_all
+        )
+        await self.repo.save_profile(profile)
+
+    async def has_object_override(self, user_id: str, object_name: str, required_access: str) -> bool:
+        """
+        O(1) check for the View All / Modify All record-level bypass.
+
+        An override only widens WHICH records a user can reach. It never grants the underlying
+        object right, so a profile that has allow_view_all but not allow_read gets nothing.
+        """
+        user = await self.repo.get_user(user_id)
+        if not user:
+            return False
+        profile = await self.repo.get_profile(user.profile_id)
+        if not profile:
+            return False
+        obj_perms = profile.object_permissions.get(object_name)
         if not obj_perms:
             return False
 
         if required_access in ('READ', 'VIEW'):
-            return obj_perms.allow_view_all or obj_perms.allow_modify_all
-        if required_access in ('EDIT', 'TRANSFER', 'DELETE'):
-            return obj_perms.allow_modify_all
-
+            return bool(obj_perms.allow_read and (obj_perms.allow_view_all or obj_perms.allow_modify_all))
+        if required_access in ('EDIT', 'TRANSFER'):
+            return bool(obj_perms.allow_modify_all and obj_perms.allow_update)
+        if required_access == 'DELETE':
+            return bool(obj_perms.allow_modify_all and obj_perms.allow_delete)
         return False
 
     async def has_record_access(self, user_id: str, object_name: str, record_id: str, required_access: str) -> bool:

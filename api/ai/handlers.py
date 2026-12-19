@@ -181,24 +181,19 @@ class AIToolHandlers:
             return {"error": str(e)}
 
     @staticmethod
-    async def update_object_permissions(args: Dict[str, Any], sec_repo: Any) -> Dict[str, Any]:
+    async def update_object_permissions(args: Dict[str, Any], security_core: Any) -> Dict[str, Any]:
+        """Delegates to the Core so the AI path follows the same rules as the REST endpoint
+        (override flags are preserved, View All / Modify All need their base right)."""
         try:
-            profile_id = args["profile_id"]
-            object_name = args["object_name"]
-            
-            profile = await sec_repo.get_profile(profile_id)
-            if not profile:
-                return {"error": f"Profile '{profile_id}' not found."}
-
-            profile.object_permissions[object_name] = ObjectPermission(
+            await security_core.update_object_permission(
+                profile_id=args["profile_id"],
+                object_name=args["object_name"],
                 allow_create=args.get("allow_create", False),
                 allow_read=args.get("allow_read", False),
                 allow_update=args.get("allow_update", False),
                 allow_delete=args.get("allow_delete", False)
             )
-
-            await sec_repo.save_profile(profile)
-            return {"status": "Success", "message": f"Updated permissions for {object_name} on Profile {profile_id}"}
+            return {"status": "Success", "message": f"Updated permissions for {args['object_name']} on Profile {args['profile_id']}"}
         except Exception as e:
             return {"error": str(e)}
 
@@ -390,7 +385,7 @@ class AIToolHandlers:
             return {"error": str(e)}
 
     # @staticmethod
-    # async def deploy_module_blueprint(args: Dict[str, Any], schema_engine: Any, sec_repo: Any) -> Dict[str, Any]:
+    # async def deploy_module_blueprint(args: Dict[str, Any], schema_engine: Any, security_core: Any) -> Dict[str, Any]:
     #     """Executes a full module deployment in a single backend process."""
     #     try:
     #         object_name = args["object_name"]
@@ -419,7 +414,7 @@ class AIToolHandlers:
 
 
     @staticmethod
-    async def deploy_module_blueprint(args: Dict[str, Any], schema_engine: Any, sec_repo: Any) -> Dict[str, Any]:
+    async def deploy_module_blueprint(args: Dict[str, Any], schema_engine: Any, security_core: Any) -> Dict[str, Any]:
         """Builds an object in one batch, then reads back what actually exists."""
         try:
             object_name = args["object_name"]
@@ -438,7 +433,7 @@ class AIToolHandlers:
             # 3. Apply permissions, same treatment
             for perm_config in args.get("permissions", []):
                 perm_config["object_name"] = object_name
-                result = await AIToolHandlers.update_object_permissions(perm_config, sec_repo)
+                result = await AIToolHandlers.update_object_permissions(perm_config, security_core)
                 if "error" in result:
                     failures.append(f"Permissions for '{perm_config.get('profile_id')}': {result['error']}")
 

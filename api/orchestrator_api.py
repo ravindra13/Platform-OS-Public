@@ -24,8 +24,10 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
         
         try:
             await services.schema_engine.create_object(object_name, obj.get("label", object_name))
+            # The administrator profile must be able to see and fix every record of a new object.
             admin_profile.object_permissions[object_name] = ObjectPermission(
-                allow_create=True, allow_read=True, allow_update=True, allow_delete=True
+                allow_create=True, allow_read=True, allow_update=True, allow_delete=True,
+                allow_view_all=True, allow_modify_all=True
             )
             created_objects.append(object_name)
         except ValueError as e:

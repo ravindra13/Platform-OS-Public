@@ -145,7 +145,7 @@ async def process_ai_prompt(
                 elif func_name == "add_validation_rule":
                     tool_result = await AIToolHandlers.add_validation_rule(raw_args, services.schema_engine)
                 elif func_name == "update_object_permissions":
-                    tool_result = await AIToolHandlers.update_object_permissions(raw_args, services.sec_repo)
+                    tool_result = await AIToolHandlers.update_object_permissions(raw_args, services.security_core)
                 elif func_name == "update_field_security":
                     tool_result = await AIToolHandlers.update_field_security(raw_args, services.security_core)
                 elif func_name == "update_validation_rule":
@@ -173,7 +173,7 @@ async def process_ai_prompt(
 
                 elif func_name == "deploy_module_blueprint":
                     # Requires both schema_engine and sec_repo
-                    tool_result = await AIToolHandlers.deploy_module_blueprint(raw_args, services.schema_engine, services.sec_repo)
+                    tool_result = await AIToolHandlers.deploy_module_blueprint(raw_args, services.schema_engine, services.security_core)
                 else:
                     tool_result = {"error": f"Tool '{func_name}' is not authorized in this mode."}    
             except Exception as e:

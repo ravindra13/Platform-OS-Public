@@ -93,7 +93,7 @@ async function fetchProfileMatrix() {
             const name = obj.object_name;
             const perms = (profile.object_permissions && profile.object_permissions[name])
                 ? profile.object_permissions[name]
-                : { allow_read: false, allow_create: false, allow_update: false, allow_delete: false };
+                : { allow_read: false, allow_create: false, allow_update: false, allow_delete: false, allow_view_all: false, allow_modify_all: false };
 
             rows += `
                 <tr class="border-t border-slate-200/80 hover:bg-slate-50/50 transition-colors">
@@ -102,6 +102,8 @@ async function fetchProfileMatrix() {
                     <td class="px-6 py-3.5 text-center"><input type="checkbox" id="R_${name}" ${perms.allow_read ? 'checked' : ''} class="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"></td>
                     <td class="px-6 py-3.5 text-center"><input type="checkbox" id="U_${name}" ${perms.allow_update ? 'checked' : ''} class="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"></td>
                     <td class="px-6 py-3.5 text-center"><input type="checkbox" id="D_${name}" ${perms.allow_delete ? 'checked' : ''} class="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"></td>
+                    <td class="px-6 py-3.5 text-center"><input type="checkbox" id="V_${name}" ${perms.allow_view_all ? 'checked' : ''} class="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"></td>
+                    <td class="px-6 py-3.5 text-center"><input type="checkbox" id="M_${name}" ${perms.allow_modify_all ? 'checked' : ''} class="w-4 h-4 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"></td>
                     <td class="px-6 py-3.5 text-right">
                         <button class="save-row-btn text-indigo-600 hover:text-indigo-800 text-[13px] font-bold tracking-wide" data-obj="${name}">Save Row</button>
                     </td>
@@ -118,6 +120,8 @@ async function fetchProfileMatrix() {
                         <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-center">Read</th>
                         <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-center">Update</th>
                         <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-center">Delete</th>
+                        <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-center" title="See every record of this object, not only own or shared ones">View All</th>
+                        <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-center" title="Edit, delete and share every record (includes View All)">Modify All</th>
                         <th class="px-6 py-3.5 text-[11px] font-bold text-slate-400 uppercase tracking-widest text-right">Action</th>
                     </tr>
                 </thead>
@@ -141,7 +145,9 @@ async function saveObjectPerms(profileId, objectName) {
         allow_create: document.getElementById(`C_${objectName}`).checked,
         allow_read: document.getElementById(`R_${objectName}`).checked,
         allow_update: document.getElementById(`U_${objectName}`).checked,
-        allow_delete: document.getElementById(`D_${objectName}`).checked
+        allow_delete: document.getElementById(`D_${objectName}`).checked,
+        allow_view_all: document.getElementById(`V_${objectName}`).checked,
+        allow_modify_all: document.getElementById(`M_${objectName}`).checked
     };
 
     try {
