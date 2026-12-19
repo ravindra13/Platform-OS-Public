@@ -1,5 +1,5 @@
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 class DataRegion(Enum):
@@ -11,6 +11,7 @@ class DataRegion(Enum):
 class TenantRoutingConfig:
     tenant_id: str
     region: DataRegion
-    db_connection_string: str   # The physical Postgres/DB URL
-    read_replica_url: Optional[str] = None # For routing GET queries to a faster read-only node
+    # Credentials live in these two: they never appear in repr()/logs (and must never reach an API response).
+    db_connection_string: str = field(repr=False)   # The physical Postgres/DB URL
+    read_replica_url: Optional[str] = field(default=None, repr=False)  # For routing GET queries to a faster read-only node
     is_active: bool = True

@@ -1,5 +1,19 @@
 from typing import Dict, Optional
+from urllib.parse import urlsplit
 from foundation.core.sovereignty_types import DataRegion, TenantRoutingConfig
+
+
+def redact_dsn(dsn: Optional[str]) -> str:
+    """A connection string safe to print or return: no user, no password, no query parameters (host/port/database only)."""
+    if not dsn:
+        return ""
+    try:
+        parts = urlsplit(dsn)
+        host = parts.hostname or "?"
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}"
+    except ValueError:
+        return "<unparseable connection string>"
 
 class SovereigntyRouter:
     """
@@ -39,6 +53,15 @@ class SovereigntyRouter:
         """Called by the Query Engine to direct GET/Search queries to read replicas."""
         config = self._get_active_config(tenant_id)
         return config.read_replica_url or config.db_connection_string
+
+    def describe_node(self, tenant_id: str, replica: bool = False) -> str:
+        """
+        A label for the node that serves a tenant, safe to hand to a client or a log: region and role only.
+        (Use this - never get_primary_connection / get_read_connection - wherever the result is displayed or returned.)
+        """
+        config = self._get_active_config(tenant_id)
+        role = "replica" if replica and config.read_replica_url else "primary"
+        return f"{config.region.value}/{role}"
 
     def get_region(self, tenant_id: str) -> DataRegion:
         """Identifies the geographic jurisdiction governing the tenant's data."""

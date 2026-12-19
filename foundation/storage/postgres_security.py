@@ -26,13 +26,13 @@ class PostgresSecurityMixin:
             ON CONFLICT (tenant_id, user_id) DO UPDATE
             SET payload = EXCLUDED.payload;
         """
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, user.user_id, json.dumps(user_dict))
 
     async def get_user(self, user_id: str, tenant_id: Optional[str] = None) -> Optional[User]:
         tenant_id = require_tenant(tenant_id)
         query = "SELECT tenant_id, payload FROM erp_users WHERE tenant_id = $1 AND user_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(query, tenant_id, user_id)
         if row:
             data = json.loads(row["payload"])
@@ -57,13 +57,13 @@ class PostgresSecurityMixin:
             ON CONFLICT (tenant_id, profile_id) DO UPDATE
             SET payload = EXCLUDED.payload;
         """
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, profile.profile_id, json.dumps(profile_dict))
 
     async def get_profile(self, profile_id: str) -> Optional[Profile]:
         tenant_id = require_tenant()
         query = "SELECT payload FROM erp_profiles WHERE tenant_id = $1 AND profile_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(query, tenant_id, profile_id)
 
         if row:
@@ -105,13 +105,13 @@ class PostgresSecurityMixin:
                 WHERE tenant_id = $1 AND id = $2 LIMIT 1;
             """
             args = (tenant_id, record_id)
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             return await conn.fetchval(query, *args)
 
     async def get_record_shares(self, record_id: str) -> List[RecordShare]:
         tenant_id = require_tenant()
         query = "SELECT record_id, user_id, access_level FROM record_shares WHERE tenant_id = $1 AND record_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query, tenant_id, record_id)
         return [RecordShare(record_id=r["record_id"], user_id=r["user_id"], access_level=r["access_level"]) for r in rows]
 
@@ -124,13 +124,13 @@ class PostgresSecurityMixin:
             ON CONFLICT (tenant_id, record_id, user_id) DO UPDATE
             SET access_level = EXCLUDED.access_level;
         """
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, record_id, user_id, access_level)
 
     async def get_shared_record_ids(self, user_id: str) -> List[str]:
         tenant_id = require_tenant()
         query = "SELECT record_id FROM record_shares WHERE tenant_id = $1 AND user_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query, tenant_id, user_id)
         return [row["record_id"] for row in rows]
 
@@ -138,7 +138,7 @@ class PostgresSecurityMixin:
         """Fetches every user of the active tenant (never other tenants')."""
         tenant_id = require_tenant()
         query = "SELECT tenant_id, payload FROM erp_users WHERE tenant_id = $1;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query, tenant_id)
 
         users = []
@@ -159,19 +159,19 @@ class PostgresSecurityMixin:
         """Removes explicit record-level sharing for a user."""
         tenant_id = require_tenant()
         query = "DELETE FROM record_shares WHERE tenant_id = $1 AND record_id = $2 AND user_id = $3;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, record_id, user_id)
 
     async def delete_user(self, user_id: str) -> None:
         """Removes the identity login from the security layer (this tenant only)."""
         tenant_id = require_tenant()
         query = "DELETE FROM erp_users WHERE tenant_id = $1 AND user_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, user_id)
 
     async def delete_profile(self, profile_id: str) -> None:
         """Removes the profile from the security layer (this tenant only)."""
         tenant_id = require_tenant()
         query = "DELETE FROM erp_profiles WHERE tenant_id = $1 AND profile_id = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             await conn.execute(query, tenant_id, profile_id)

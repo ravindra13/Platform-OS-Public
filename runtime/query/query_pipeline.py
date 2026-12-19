@@ -35,7 +35,7 @@ class QueryPipelineOrchestrator:
         query_tree = await self.parser.parse_query(query.object_name, query.fields)
 
         # # Step 1: Sovereignty Check & Read Replica Connection
-        read_target_node = self.router.get_read_connection(context.user.tenant_id)
+        read_target_node = self.router.describe_node(context.user.tenant_id, replica=True)   # a label, never the connection string
 
         allowed_base_fields = []
         # # Step 2: Object-Level Security Check

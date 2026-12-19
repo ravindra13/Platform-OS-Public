@@ -29,7 +29,14 @@ from dotenv import load_dotenv
 
 load_dotenv() # Add this line to read the .env file
 
-POSTGRES_DSN = os.environ.get("POSTGRES_DSN", "postgresql://postgres:1234@localhost:5432/my_erp_db")
+# The database connection string comes from the environment (.env locally, a secret store in production).
+_LOCAL_DEV_DSN = "postgresql://postgres:1234@localhost:5432/my_erp_db"
+POSTGRES_DSN = os.environ.get("POSTGRES_DSN")
+if not POSTGRES_DSN:
+    if os.environ.get("APP_ENV", "development").lower() == "production":
+        raise RuntimeError("POSTGRES_DSN is not set. Refusing to start in production with the built-in development database.")
+    print("[Server] WARNING: POSTGRES_DSN is not set; using the local development default. Put it in .env (see .env.example).")
+    POSTGRES_DSN = _LOCAL_DEV_DSN
 
 
 # @asynccontextmanager

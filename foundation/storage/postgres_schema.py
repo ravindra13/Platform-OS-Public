@@ -78,7 +78,7 @@ class PostgresSchemaMixin:
         loaded_rev = getattr(schema, "_rev", None)
         new_rev = (loaded_rev or 0) + 1
         schema_dict["_rev"] = new_rev
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             if loaded_rev is None:
                 await conn.execute("""
                     INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
@@ -103,7 +103,7 @@ class PostgresSchemaMixin:
         tenant_id = require_tenant()
         schema_dict = self._schema_to_dict(schema)
         schema_dict["_rev"] = 1
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow("""
                 INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
                 VALUES ($1, $2, $3::jsonb)
@@ -119,7 +119,7 @@ class PostgresSchemaMixin:
     async def get_schema(self, object_name: str) -> Optional[ObjectDefinition]:
         tenant_id = require_tenant()
         query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             row = await conn.fetchrow(query, tenant_id, object_name)
 
         if not row:
@@ -193,7 +193,7 @@ class PostgresSchemaMixin:
         """Fetches all object schemas of the active tenant."""
         tenant_id = require_tenant()
         query = "SELECT schema_json FROM erp_schemas WHERE tenant_id = $1;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query, tenant_id)
 
         return [self._deserialize_schema(row["schema_json"]) for row in rows]
@@ -205,7 +205,7 @@ class PostgresSchemaMixin:
         relationship graph. Never expose this through an API.
         """
         query = "SELECT tenant_id, schema_json FROM erp_schemas ORDER BY tenant_id, object_name;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query)
         return [(row["tenant_id"], self._deserialize_schema(row["schema_json"])) for row in rows]
 
@@ -213,7 +213,7 @@ class PostgresSchemaMixin:
         """Names of every object schema registered for the active tenant."""
         tenant_id = require_tenant()
         query = "SELECT object_name FROM erp_schemas WHERE tenant_id = $1;"
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             rows = await conn.fetch(query, tenant_id)
         return [row["object_name"] for row in rows]
 
@@ -221,7 +221,7 @@ class PostgresSchemaMixin:
     async def purge_field_residue(self, object_name: str, field_name: str) -> None:
         """A deleted field must not leave values in records or grants in profiles behind."""
         tenant_id = require_tenant()
-        async with self.pool.acquire() as conn:
+        async with self._conn() as conn:
             async with conn.transaction():
                 await conn.execute(
                     "UPDATE erp_records SET payload = payload - $3::text "
@@ -238,7 +238,7 @@ class PostgresSchemaMixin:
             same object name are never touched.
             """
             tenant_id = require_tenant()
-            async with self.pool.acquire() as conn:
+            async with self._conn() as conn:
                 # Wrap in a transaction so if data wipe fails, the schema isn't orphaned
                 async with conn.transaction():
                     # 0. Remove the residue that would otherwise outlive the object and be inherited by a

@@ -30,7 +30,7 @@ class PostgresRecordsMixin:
         if conn:
             sequence_val = await conn.fetchval(query, tenant_id, object_name)
         else:
-            async with self.pool.acquire() as c:
+            async with self._autonomous() as c:       # the counter must not roll back with (or be locked by) the caller's transaction
                 sequence_val = await c.fetchval(query, tenant_id, object_name)
 
         return sequence_val
@@ -51,7 +51,7 @@ class PostgresRecordsMixin:
         if conn:
             await conn.execute(query, record_id, object_name, tenant_id, json.dumps(payload))
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 await c.execute(query, record_id, object_name, tenant_id, json.dumps(payload))
 
         print(f"[Postgres DB] Inserted record '{record_id}' into '{object_name}' for Tenant '{tenant_id}'")
@@ -68,7 +68,7 @@ class PostgresRecordsMixin:
         if conn:
             row = await conn.fetchrow(query, tenant_id, object_name, record_id)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 row = await c.fetchrow(query, tenant_id, object_name, record_id)
 
         if row:
@@ -95,7 +95,7 @@ class PostgresRecordsMixin:
         if conn:
             await conn.execute(query, json.dumps(updated_payload), tenant_id, object_name, record_id)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 await c.execute(query, json.dumps(updated_payload), tenant_id, object_name, record_id)
 
         print(f"[Postgres DB] Updated record '{record_id}' in '{object_name}' for Tenant '{tenant_id}'")
@@ -140,7 +140,7 @@ class PostgresRecordsMixin:
         if conn:
             records = await conn.fetch(base_query, *params.values)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 records = await c.fetch(base_query, *params.values)
 
         parsed_results = []
@@ -162,7 +162,7 @@ class PostgresRecordsMixin:
         if conn:
             result = await conn.execute(query, tenant_id, object_name, record_id)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 result = await c.execute(query, tenant_id, object_name, record_id)
 
         deleted_count = int(result.split(" ")[1]) if " " in result else 0
@@ -181,7 +181,7 @@ class PostgresRecordsMixin:
         if conn:
             rows = await conn.fetch(compiled.sql, *compiled.params)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 rows = await c.fetch(compiled.sql, *compiled.params)
 
         results = []
@@ -238,7 +238,7 @@ class PostgresRecordsMixin:
         if conn:
             result = await conn.fetchval(query, *params)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 result = await c.fetchval(query, *params)
 
         return float(result) if result is not None else 0.0
@@ -262,7 +262,7 @@ class PostgresRecordsMixin:
         if conn:
             rows = await conn.fetch(query, *args)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 rows = await c.fetch(query, *args)
         out = []
         for r in rows:
@@ -293,7 +293,7 @@ class PostgresRecordsMixin:
             await conn.execute(query, entry.tenant_id, entry.transaction_id, entry.object_name,
                                entry.record_id, entry.actor_id, entry.action, naive_timestamp, deltas_json)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 await c.execute(query, entry.tenant_id, entry.transaction_id, entry.object_name,
                                 entry.record_id, entry.actor_id, entry.action, naive_timestamp, deltas_json)
 
@@ -313,7 +313,7 @@ class PostgresRecordsMixin:
         if conn:
             rows = await conn.fetch(query, tenant_id, record_id)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 rows = await c.fetch(query, tenant_id, record_id)
 
         history = []
@@ -345,7 +345,7 @@ class PostgresRecordsMixin:
         if conn:
             row = await conn.fetchrow(query, tenant_id, object_name, external_field, external_id)
         else:
-            async with self.pool.acquire() as c:
+            async with self._conn() as c:
                 row = await c.fetchrow(query, tenant_id, object_name, external_field, external_id)
 
         if row:

@@ -22,7 +22,7 @@ class DatabaseTransactionManager:
         self.db_adapter = db_adapter
 
     async def begin_transaction(self, tenant_id: str) -> str:
-        db_url = self.router.get_primary_connection(tenant_id)
+        self.router.assert_active(tenant_id)      # refuses unknown / suspended tenants; the connection string itself is not needed here
 
         tx_id = f"TX-{uuid.uuid4().hex[:8].upper()}"
         print(f"\n[DB Transaction] --- TRANSACTION {tx_id} STARTED ---")
@@ -44,6 +44,13 @@ class DatabaseTransactionManager:
         fn = getattr(self.db_adapter, "release_savepoint", None)
         if fn and name:
             await fn(tx_id, name)
+
+    async def ensure_closed(self, tx_id: str) -> None:
+        """Rolls back if the transaction is somehow still open (e.g. the request was cancelled): its connection and
+        transaction slot must always come back. A no-op once commit/rollback has run."""
+        fn = getattr(self.db_adapter, "ensure_closed", None)
+        if fn:
+            await fn(tx_id)
 
     async def commit(self, tx_id: str) -> None:
         await self.db_adapter.commit_transaction(tx_id)

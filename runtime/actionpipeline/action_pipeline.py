@@ -112,6 +112,8 @@ class ActionPipelineOrchestrator:
                 await self.db.rollback(tx_id, str(e))
                 for p in chunk:
                     results.append(SaveResult(record_id=p.get('Id'), success=False, errors=[str(e)]))
+            finally:
+                await self.db.ensure_closed(tx_id)      # also covers cancellation, which `except Exception` does not
 
         return results
 
@@ -483,5 +485,7 @@ class ActionPipelineOrchestrator:
             await self.db.rollback(tx_id, str(e))
             for rid in record_ids:
                 results.append(DeleteResult(record_id=rid, success=False, errors=[str(e)]))
+        finally:
+            await self.db.ensure_closed(tx_id)
 
         return results
