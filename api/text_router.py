@@ -3,7 +3,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 import uuid
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
@@ -14,8 +14,18 @@ SAVE_DIR.mkdir(exist_ok=True)
 
 
 class TextSubmission(BaseModel):
-    content: str = Field(..., min_length=1, max_length=500_000, description="Pasted text content")
+    content: str = Field(..., min_length=1, description="Pasted text content")
     filename: Optional[str] = Field(default=None, description="Optional custom filename")
+
+
+def _resolve_filename(custom_name: Optional[str], fallback_prefix: str = "paste") -> str:
+    if custom_name and custom_name.strip():
+        safe_name = Path(custom_name.strip()).name
+        if not safe_name.endswith(".txt"):
+            safe_name += ".txt"
+        return safe_name
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return f"{fallback_prefix}_{timestamp}_{uuid.uuid4().hex[:6]}.txt"
 
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -34,7 +44,21 @@ HTML_PAGE = """<!DOCTYPE html>
       color: #111827;
     }
     h2 { margin-bottom: 16px; }
-    input, textarea {
+    .card {
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: #374151;
+    }
+    input[type="text"], textarea {
       width: 100%;
       box-sizing: border-box;
       padding: 10px 12px;
@@ -44,8 +68,12 @@ HTML_PAGE = """<!DOCTYPE html>
       font-size: 14px;
       font-family: inherit;
     }
+    input[type="file"] {
+      margin-bottom: 12px;
+      font-size: 14px;
+    }
     textarea {
-      min-height: 260px;
+      min-height: 220px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       resize: vertical;
     }
@@ -53,6 +81,7 @@ HTML_PAGE = """<!DOCTYPE html>
       display: flex;
       gap: 12px;
       align-items: center;
+      flex-wrap: wrap;
     }
     button {
       background: #2563eb;
@@ -73,20 +102,53 @@ HTML_PAGE = """<!DOCTYPE html>
     #status {
       margin-top: 14px;
       font-size: 14px;
+      word-break: break-word;
     }
   </style>
 </head>
 <body>
-  <h2>Paste &amp; Save Text</h2>
-  <input id="filename" type="text" placeholder="Optional filename (e.g., notes.txt)" />
-  <textarea id="content" placeholder="Paste your text here..."></textarea>
-  <div class="actions">
-    <button onclick="saveText()">Save Text</button>
-    <a href="/api/text/latest" target="_blank">View Latest File &rarr;</a>
+  <h2>Paste or Upload Text</h2>
+
+  <div class="card">
+    <label for="filename">Optional Filename (applies to paste or upload)</label>
+    <input id="filename" type="text" placeholder="e.g., notes.txt" />
+
+    <label for="content">Option 1: Paste Text</label>
+    <textarea id="content" placeholder="Paste your text here..."></textarea>
+    <div class="actions">
+      <button onclick="saveText()">Save Pasted Text</button>
+      <a href="/api/text/latest" target="_blank">View Latest File &rarr;</a>
+    </div>
   </div>
+
+  <div class="card">
+    <label for="fileInput">Option 2: Upload a Text File (.txt, .md, .csv, .json, .log)</label>
+    <input id="fileInput" type="file" accept=".txt,.md,.csv,.json,.log,text/*" />
+    <div class="actions">
+      <button onclick="uploadFile()">Upload File</button>
+    </div>
+  </div>
+
   <div id="status"></div>
 
   <script>
+    async function parseResponse(res) {
+      const rawText = await res.text();
+      let data;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`HTTP ${res.status} (${res.statusText}): ${rawText.slice(0, 150)}`);
+      }
+      if (!res.ok) {
+        const msg = Array.isArray(data.detail)
+          ? data.detail.map(e => e.msg).join(", ")
+          : data.detail;
+        throw new Error(msg || `HTTP ${res.status} error`);
+      }
+      return data;
+    }
+
     async function saveText() {
       const statusEl = document.getElementById("status");
       const content = document.getElementById("content").value;
@@ -111,14 +173,46 @@ HTML_PAGE = """<!DOCTYPE html>
           })
         });
 
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.detail || "Failed to save text");
-        }
-
+        const data = await parseResponse(res);
         statusEl.style.color = "#16a34a";
         statusEl.textContent = `Saved as "${data.filename}" (${data.bytes_written} bytes).`;
         document.getElementById("content").value = "";
+      } catch (err) {
+        statusEl.style.color = "#dc2626";
+        statusEl.textContent = `Error: ${err.message}`;
+      }
+    }
+
+    async function uploadFile() {
+      const statusEl = document.getElementById("status");
+      const fileInput = document.getElementById("fileInput");
+      const filenameVal = document.getElementById("filename").value.trim();
+
+      if (!fileInput.files.length) {
+        statusEl.style.color = "#dc2626";
+        statusEl.textContent = "Please choose a file first.";
+        return;
+      }
+
+      statusEl.style.color = "#374151";
+      statusEl.textContent = "Uploading...";
+
+      try {
+        const formData = new FormData();
+        formData.append("file", fileInput.files[0]);
+        if (filenameVal) {
+          formData.append("filename", filenameVal);
+        }
+
+        const res = await fetch("/api/text/upload", {
+          method: "POST",
+          body: formData
+        });
+
+        const data = await parseResponse(res);
+        statusEl.style.color = "#16a34a";
+        statusEl.textContent = `Uploaded as "${data.filename}" (${data.bytes_written} bytes).`;
+        fileInput.value = "";
       } catch (err) {
         statusEl.style.color = "#dc2626";
         statusEl.textContent = `Error: ${err.message}`;
@@ -137,14 +231,7 @@ def text_paste_page():
 
 @router.post("/save")
 def save_pasted_text(payload: TextSubmission):
-    if payload.filename:
-        safe_name = Path(payload.filename).name
-        if not safe_name.endswith(".txt"):
-            safe_name += ".txt"
-    else:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_name = f"paste_{timestamp}_{uuid.uuid4().hex[:6]}.txt"
-
+    safe_name = _resolve_filename(payload.filename, fallback_prefix="paste")
     file_path = SAVE_DIR / safe_name
 
     try:
@@ -156,6 +243,36 @@ def save_pasted_text(payload: TextSubmission):
         "status": "saved",
         "filename": safe_name,
         "bytes_written": len(payload.content.encode("utf-8")),
+    }
+
+
+@router.post("/upload")
+async def upload_text_file(
+    file: UploadFile = File(...),
+    filename: Optional[str] = Form(default=None),
+):
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    try:
+        content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="File must be UTF-8 encoded text.")
+
+    chosen_name = filename or file.filename
+    safe_name = _resolve_filename(chosen_name, fallback_prefix="upload")
+    file_path = SAVE_DIR / safe_name
+
+    try:
+        file_path.write_text(content, encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save file: {exc}")
+
+    return {
+        "status": "saved",
+        "filename": safe_name,
+        "bytes_written": len(raw_bytes),
     }
 
 
