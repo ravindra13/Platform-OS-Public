@@ -14,7 +14,7 @@ SAVE_DIR.mkdir(exist_ok=True)
 
 
 class TextSubmission(BaseModel):
-    content: str = Field(..., min_length=1, max_length=100_000, description="Pasted text content")
+    content: str = Field(..., min_length=1, max_length=500_000, description="Pasted text content")
     filename: Optional[str] = Field(default=None, description="Optional custom filename")
 
 
