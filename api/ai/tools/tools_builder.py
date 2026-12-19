@@ -79,7 +79,7 @@ MODULE_BUILDER_TOOL = {
                                     "properties": {
                                         "flow_id": { "type": "string", "description": "Unique identifier, e.g., 'calculate_total_discount'" },
                                         "target_object": { "type": "string", "description": "The object this flow runs on" },
-                                        "trigger_event": { "type": "string", "enum": ["ON_CREATE", "ON_UPDATE", "ON_CREATE_OR_UPDATE", "ON_DELETE"] },
+                                        "trigger_event": { "type": "string", "enum": ["ON_CREATE", "ON_UPDATE", "ON_CREATE_OR_UPDATE"] },
                                         "execution_phase": { "type": "string", "enum": ["BEFORE_SAVE", "AFTER_SAVE"] },
                                         "active": { "type": "boolean" },
                                         "variables": FLOW_VARIABLES_SCHEMA,

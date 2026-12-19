@@ -2,20 +2,22 @@ EXECUTE_DATA_QUERY_TOOL = {
     "type": "function",
     "function": {
         "name": "execute_data_query",
-        "description": "Queries database records for an object with optional field selection and filters.",
+        "description": ("Reads records of an object. At most 100 records are returned (no paging): when 'truncated' is true in the result there are more, "
+                        "so narrow the filters. Use the exact field names from get_object_schema; a reference field is read as its '...Id' value."),
         "parameters": {
             "type": "object",
             "properties": {
                 "object_name": {"type": "string"},
-                "fields": {"type": "array", "items": {"type": "string"}},
+                "fields": {"type": "array", "items": {"type": "string"}, "description": "Field names to return."},
                 "filters": {
                     "type": "array",
                     "items": {
                         "type": "object",
                         "properties": {
                             "field": {"type": "string"},
-                            "operator": {"type": "string", "enum": ["=", "!=", ">", "<", "IN", "LIKE", "ILIKE"]},
-                            "value": {}
+                            "operator": {"type": "string", "enum": ["=", "!=", ">", "<", "IN", "LIKE", "ILIKE"],
+                                         "description": "IN takes a list value. LIKE / ILIKE use % as the wildcard (ILIKE ignores case). Comparisons are on the stored text, so use ISO dates (YYYY-MM-DD)."},
+                            "value": {"description": "The value to compare with (a list for IN)."}
                         },
                         "required": ["field", "operator", "value"]
                     }

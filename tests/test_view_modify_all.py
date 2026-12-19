@@ -162,15 +162,26 @@ def test_core_reports_an_unknown_profile():
 
 
 def test_ai_tool_uses_the_same_rules_and_does_not_wipe_overrides():
-    from api.ai.handlers import AIToolHandlers
+    """Runs through the real AI dispatcher: the AI path must obey the core's rules, and keep what it was not asked to change."""
+    import types
+    from api.ai.handlers import ToolContext
+    from api.ai.registry import execute_tool
     core, profile = _core(allow_create=True, allow_read=True, allow_update=True, allow_delete=True,
                           allow_view_all=True, allow_modify_all=True)
-    ok = asyncio.run(AIToolHandlers.update_object_permissions(
-        {"profile_id": "P", "object_name": "Doc", "allow_read": True, "allow_update": True}, core))
+
+    class _Engine:
+        async def get_object_blueprint(self, name):
+            return object() if name == "Doc" else None
+    ctx = ToolContext(
+        req_context=types.SimpleNamespace(mode="SYSTEM", user=types.SimpleNamespace(user_id="u", tenant_id="t")),
+        services=types.SimpleNamespace(security_core=core, sec_repo=core.repo, schema_engine=_Engine()))
+
+    def run(args):
+        return asyncio.run(execute_tool("update_object_permissions", args, ctx))
+    ok = run({"profile_id": "P", "object_name": "Doc", "allow_read": True, "allow_update": True})
     assert ok["status"] == "Success"
     assert profile.object_permissions["Doc"].allow_view_all and profile.object_permissions["Doc"].allow_modify_all
-    bad = asyncio.run(AIToolHandlers.update_object_permissions(
-        {"profile_id": "P", "object_name": "Doc", "allow_read": False}, core))      # would leave View All without Read
+    assert profile.object_permissions["Doc"].allow_create and profile.object_permissions["Doc"].allow_delete      # not asked: kept
+    bad = run({"profile_id": "P", "object_name": "Doc", "allow_read": False})      # would leave View All without Read
     assert "require the Read permission" in bad["error"]
-    missing = asyncio.run(AIToolHandlers.update_object_permissions({"profile_id": "X", "object_name": "Doc"}, core))
-    assert missing["error"] == "Profile 'X' not found."
+    assert run({"profile_id": "X", "object_name": "Doc"})["error"] == "Profile 'X' not found."

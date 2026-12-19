@@ -9,11 +9,11 @@ import graphlib
 import keyword
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from foundation.core.schema_types import FieldType, ReferenceConfig
 from foundation.expressions.expression_sanitizer import (
-    CONTROL_RE, ExpressionError, SanitizedExpression, require_boolean, sanitize_expression,
+    CONTROL_RE, ExpressionError, _HTML_TAG_RE, SanitizedExpression, require_boolean, sanitize_expression,
     sanitize_identifier, sanitize_message,
 )
 
@@ -245,3 +245,94 @@ def sanitize_flow_expressions(flow_def: Any) -> None:
                 var["expression"] = norm
             else:
                 var.expression = norm
+
+
+# ---- UI metadata: layouts, saved views, capabilities ---------------------------------------------------------
+# The renderers the frontend knows (frontend/js/layout_factory.js) plus the record detail layout.
+KNOWN_LAYOUT_NAMES = frozenset({
+    "list", "kanban", "calendar", "split_pane", "gantt", "spatial", "spreadsheet", "hierarchy",
+    "inventory", "catalogue", "gallery", "inbox", "detail",
+})
+_VIEW_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_\-]{0,63}")
+RESERVED_VIEW_KEYS = frozenset({"view_id", "tab_label", "view_type", "visible_to_roles"})
+MAX_UI_CONFIG_BYTES = 64 * 1024
+MAX_UI_CONFIG_DEPTH = 12
+# keys whose value is a list of field names of the object itself
+_FIELD_LIST_KEYS = frozenset({"fields", "columns", "cardFields", "formFields", "editableFields"})
+
+
+def check_layout_name(name: Any) -> str:
+    if not isinstance(name, str) or name not in KNOWN_LAYOUT_NAMES:
+        raise ExpressionError(f"Unknown layout {name!r}. Use one of: {', '.join(sorted(KNOWN_LAYOUT_NAMES))}.")
+    return name
+
+
+def check_view_id(view_id: Any) -> str:
+    return sanitize_identifier(view_id, what="view id", pattern=_VIEW_ID_RE)
+
+
+def sanitize_ui_config(config: Any, *, what: str = "configuration") -> Dict[str, Any]:
+    """A layout/view configuration is stored verbatim and rendered by the frontend: bound its shape and keep markup out."""
+    import json
+    if not isinstance(config, dict):
+        raise ExpressionError(f"The {what} must be an object.")
+
+    def walk(node: Any, depth: int) -> None:
+        if depth > MAX_UI_CONFIG_DEPTH:
+            raise ExpressionError(f"The {what} is nested too deeply (more than {MAX_UI_CONFIG_DEPTH} levels).")
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if not isinstance(k, str) or not k or len(k) > 100 or CONTROL_RE.search(k):
+                    raise ExpressionError(f"The {what} has an invalid key {k!r}.")
+                walk(v, depth + 1)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, depth + 1)
+        elif isinstance(node, str):
+            if len(node) > 2000 or CONTROL_RE.search(node):
+                raise ExpressionError(f"The {what} contains an overlong or control-character string.")
+            if _HTML_TAG_RE.search(node):
+                raise ExpressionError(f"The {what} must not contain HTML tags.")
+        elif not (node is None or isinstance(node, (bool, int, float))):
+            raise ExpressionError(f"The {what} contains an unsupported value of type {type(node).__name__}.")
+
+    walk(config, 1)
+    if len(json.dumps(config)) > MAX_UI_CONFIG_BYTES:
+        raise ExpressionError(f"The {what} is too large (over {MAX_UI_CONFIG_BYTES // 1024} KB).")
+    return config
+
+
+def check_layout_fields(config: Any, field_names: Iterable[str], *, what: str = "layout") -> None:
+    """Lists of plain field names inside a layout must name real fields (dotted paths: the first segment must)."""
+    known = set(field_names)
+    missing: List[str] = []
+
+    def exists(name: str) -> bool:
+        head = name.split(".")[0]
+        return head in known or f"{head}Id" in known
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in _FIELD_LIST_KEYS and isinstance(v, list):
+                    missing.extend(x for x in v if isinstance(x, str) and not exists(x))
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(config)
+    if missing:
+        raise ExpressionError(f"The {what} names field(s) that do not exist: {', '.join(sorted(set(missing))[:8])}.")
+
+
+def sanitize_capabilities(capabilities: Any) -> List[str]:
+    if not isinstance(capabilities, list) or len(capabilities) > 50:
+        raise ExpressionError("capabilities must be a list of at most 50 names.")
+    out: List[str] = []
+    for c in capabilities:
+        if not isinstance(c, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-]{0,63}", c):
+            raise ExpressionError(f"Invalid capability name {c!r}.")
+        if c not in out:
+            out.append(c)
+    return out

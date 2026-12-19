@@ -110,7 +110,7 @@ BASE_FLOW_STEPS_SCHEMA = {
                                 "type": "object",
                                 "properties": {
                                     "field": { "type": "string" },
-                                    "operator": { "type": "string", "enum": ["==", "!=", ">", "<", ">=", "<=", "IS_NULL"] },
+                                    "operator": { "type": "string", "enum": ["==", "!=", ">", "<", ">=", "<=", "IS_NULL", "CONTAINS", "BEGINS_WITH", "IN"] },
                                     "value": { "type": "string" },
                                     "rightOperandType": { "type": "string", "enum": ["STRING", "REFERENCE"] }
                                 }

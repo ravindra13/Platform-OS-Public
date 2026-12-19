@@ -1,3 +1,8 @@
+// Labels come from stored metadata (and from the AI assistant): they are text, never markup.
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+}
+
 
 import { fetchObjectsList } from './services/api.js';
 // js/sidebar.js
@@ -66,8 +71,8 @@ export async function loadSidebar() {
 
                         // Render with a subtle subtitle indicating the parent object (e.g. Critical Patients • Patient)
                         viewLink.innerHTML = `
-                            ${view.tab_label || view.view_type}
-                            <span class="block text-[10px] font-medium text-slate-400 mt-0.5">${obj.label || obj.object_name}</span>
+                            ${escapeHtml(view.tab_label || view.view_type)}
+                            <span class="block text-[10px] font-medium text-slate-400 mt-0.5">${escapeHtml(obj.label || obj.object_name)}</span>
                         `;
 
                         viewLink.onclick = (e) => {

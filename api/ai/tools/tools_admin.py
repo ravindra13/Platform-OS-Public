@@ -131,8 +131,10 @@ def get_create_flow_tool():
                 "properties": {
                     "flow_id": {"type": "string"},
                     "target_object": {"type": "string"},
-                    "trigger_event": {"type": "string", "enum": ["ON_CREATE", "ON_UPDATE", "ON_CREATE_OR_UPDATE", "ON_DELETE"]},
+                    "trigger_event": {"type": "string", "enum": ["ON_CREATE", "ON_UPDATE", "ON_CREATE_OR_UPDATE"],
+                                      "description": "When the flow runs. Flows run on saves only (there is no delete trigger)."},
                     "execution_phase": {"type": "string", "enum": ["BEFORE_SAVE", "AFTER_SAVE"]},
+                    "active": {"type": "boolean", "description": "false deploys the flow switched off. Default true. Saving a flow with an existing flow_id REPLACES it."},
                     "variables": FLOW_VARIABLES_SCHEMA, 
                     "steps": steps_schema          
                 },
@@ -161,7 +163,9 @@ ADD_FIELD_TOOL = {
     "type": "function",
     "function": {
         "name": "add_field",
-        "description": "Adds a new field (column) to an existing object.",
+        "description": ("Adds a new field (column) to an existing object. An existing field's data type cannot be changed (delete and re-add it). "
+                        "A ROLLUP_SUMMARY summarises a child object's rows (SUM/MIN/MAX need a numeric target_field) and the child needs a "
+                        "reference field pointing back at this object."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -184,6 +188,18 @@ ADD_FIELD_TOOL = {
                 "target_object": {
                     "type": "string",
                     "description": "MANDATORY if data_type is 'REFERENCE'. The exact name of the parent object."
+                },
+                "relationship_type": {
+                    "type": "string", "enum": ["LOOKUP", "MASTER_DETAIL"],
+                    "description": "REFERENCE only. LOOKUP (default) is an optional link. MASTER_DETAIL makes the record a dependent child of its parent (use it for line items)."
+                },
+                "deletion_behavior": {
+                    "type": "string", "enum": ["RESTRICT", "CASCADE", "SET_NULL"],
+                    "description": "REFERENCE only: what happens to this record when its parent is deleted. RESTRICT (default) blocks the delete; CASCADE deletes the children; SET_NULL clears the link."
+                },
+                "filter_expression": {
+                    "type": "string",
+                    "description": "REFERENCE: limits which parent records can be chosen. ROLLUP_SUMMARY: only child rows for which this is true are counted, written with the CHILD's own field names, e.g. IsBillable == True."
                 },
                 # "expression": { "type": "string", "description": "MANDATORY if data_type is FORMULA. Use AST-compatible expressions." },
                 # "return_type": { "type": "string", "description": "MANDATORY if data_type is FORMULA." },
@@ -241,7 +257,8 @@ UPDATE_OBJECT_PERMISSIONS_TOOL = {
     "type": "function",
     "function": {
         "name": "update_object_permissions",
-        "description": "Modifies Object-Level Security (CRUD) for a specific user profile.",
+        "description": ("Changes Object-Level Security for a profile. ONLY the flags you pass change; every flag you leave out keeps its current value. "
+                        "View All / Modify All let the profile see / edit every record of the object, not just its own and shared ones."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -250,7 +267,9 @@ UPDATE_OBJECT_PERMISSIONS_TOOL = {
                 "allow_create": {"type": "boolean"},
                 "allow_read": {"type": "boolean"},
                 "allow_update": {"type": "boolean"},
-                "allow_delete": {"type": "boolean"}
+                "allow_delete": {"type": "boolean"},
+                "allow_view_all": {"type": "boolean", "description": "Requires allow_read."},
+                "allow_modify_all": {"type": "boolean", "description": "Requires allow_read and allow_update; implies View All."}
             },
             "required": ["profile_id", "object_name"]
         }
@@ -303,7 +322,7 @@ DELETE_OBJECT_TOOL = {
     "type": "function",
     "function": {
         "name": "delete_object",
-        "description": "Drops an entire object (table) and all its data. Will fail if protected by RESTRICT dependencies.",
+        "description": "PERMANENTLY drops an object and all its records. Refused while anything still depends on it (fields in other objects pointing at it, rollups over it, flows writing to it): remove those first. Ask the user to confirm before calling.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -318,7 +337,7 @@ DELETE_FIELD_TOOL = {
     "type": "function",
     "function": {
         "name": "delete_field",
-        "description": "Drops a specific field (column) from an object.",
+        "description": "PERMANENTLY drops a field and the values stored in it. Refused while a formula, rule, rollup, lookup filter or flow still uses it. Ask the user to confirm before calling.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -334,7 +353,7 @@ DELETE_USER_TOOL = {
     "type": "function",
     "function": {
         "name": "delete_user",
-        "description": "Fully offboards a user by wiping them from both the identity/security layer and the metadata layer.",
+        "description": "Offboards a user: removes their login and their User record. Refused for the caller themself, for unknown users and for the last administrator. Ask the user to confirm before calling.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -349,7 +368,7 @@ DELETE_PROFILE_TOOL = {
     "type": "function",
     "function": {
         "name": "delete_profile",
-        "description": "Fully deletes a security profile from both the identity layer and the metadata layer.",
+        "description": "Deletes a security profile. Refused for PROF-ADMIN, for unknown profiles and while any user is still assigned to it (move them first). Ask the user to confirm before calling.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -364,7 +383,8 @@ DEPLOY_MODULE_BLUEPRINT_TOOL = {
     "type": "function",
     "function": {
         "name": "deploy_module_blueprint",
-        "description": "Deploys an entire object schema, its fields, and its profile permissions in a single transaction. Use this exclusively to execute the build once the client passes the Proposal Gate.",
+        "description": ("Builds one object with its plain fields and profile permissions in one call, once the client has approved the proposal. It is NOT one transaction: it creates the object and then adds each field, and the result lists exactly what exists (actual_fields) and what failed. "
+                        "If the object already exists it carries on and adds the missing fields, so a partly-failed build can simply be re-run with the corrected fields. Calculated fields (formula, roll-up) are added afterwards with add_field."),
         "parameters": {
             "type": "object",
             "properties": {
@@ -378,11 +398,13 @@ DEPLOY_MODULE_BLUEPRINT_TOOL = {
                             "field_name": {"type": "string"},
                             "data_type": {
                                 "type": "string",
-                                "enum": ["STRING", "NUMBER", "BOOLEAN", "REFERENCE", "PICKLIST", "DATE", "CURRENCY"]
+                                "enum": ["STRING", "NUMBER", "BOOLEAN", "REFERENCE", "PICKLIST", "DATE", "DATETIME", "TIME", "CURRENCY", "PERCENT", "EMAIL", "PHONE", "URL"]
                             },
                             "required": {"type": "boolean"},
                             "allowed_values": {"type": "array", "items": {"type": "string"}},
-                            "target_object": {"type": "string"}
+                            "target_object": {"type": "string"},
+                            "relationship_type": {"type": "string", "enum": ["LOOKUP", "MASTER_DETAIL"]},
+                            "deletion_behavior": {"type": "string", "enum": ["RESTRICT", "CASCADE", "SET_NULL"]}
                         },
                         "required": ["field_name", "data_type"]
                     }
@@ -396,7 +418,9 @@ DEPLOY_MODULE_BLUEPRINT_TOOL = {
                             "allow_create": {"type": "boolean"},
                             "allow_read": {"type": "boolean"},
                             "allow_update": {"type": "boolean"},
-                            "allow_delete": {"type": "boolean"}
+                            "allow_delete": {"type": "boolean"},
+                            "allow_view_all": {"type": "boolean"},
+                            "allow_modify_all": {"type": "boolean"}
                         },
                         "required": ["profile_id"]
                     }

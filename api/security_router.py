@@ -377,77 +377,47 @@ async def revoke_share_endpoint(
 
 @router.delete("/users/{user_id}")
 async def delete_user(
-    user_id: str, 
+    user_id: str,
     x_tenant_id: str = Header(...),
     x_user_id: str = Header(...),
     x_execution_mode: str = Header("USER")
 ):
-    """Admin endpoint to offboard a user from BOTH Identity and Metadata layers."""
+    """Admin endpoint to offboard a user from BOTH Identity and Metadata layers (rules: api.identity_admin)."""
     if x_execution_mode != 'SYSTEM':
         raise HTTPException(status_code=403, detail="Only SYSTEM mode can delete users.")
-
     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
-
-    target = await services.sec_repo.get_user(user_id, x_tenant_id)
-    if not target or target.tenant_id != x_tenant_id:
-        raise HTTPException(status_code=404, detail="User not found.")
-    if user_id == x_user_id:
-        raise HTTPException(status_code=400, detail="You cannot delete your own account.")
-
-
     try:
-        # 1. Remove the Security Identity (Login access revoked immediately)
-        await services.sec_repo.delete_user(user_id)
-
-        # 2. Prepare context for the pipeline
-        req_context, _ = await services.req_manager.prepare_request(
-            x_tenant_id, x_user_id, [], initial_mode="SYSTEM"
-        )
-        
-        # 3. Remove the Metadata Record (Fires cascades, ledgers, and cleans erp_records)
-        await services.action_pipeline.execute_delete("User", [user_id], req_context)
-
+        req_context, _ = await services.req_manager.prepare_request(x_tenant_id, x_user_id, [], initial_mode="SYSTEM")
+        await services.identity_admin.delete_user(user_id, x_user_id, req_context)
         return {"status": "success", "message": f"User '{user_id}' has been fully offboarded."}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.delete("/profiles/{profile_id}")
 async def delete_profile(
-    profile_id: str, 
+    profile_id: str,
     x_tenant_id: str = Header(...),
     x_user_id: str = Header(...),
     x_execution_mode: str = Header("USER")
 ):
-    """Admin endpoint to remove a profile from BOTH Identity and Metadata layers."""
+    """Admin endpoint to remove a profile from BOTH Identity and Metadata layers (rules: api.identity_admin)."""
     if x_execution_mode != 'SYSTEM':
         raise HTTPException(status_code=403, detail="Only SYSTEM mode can delete profiles.")
-
-    # The caller must be a real user of this tenant BEFORE anything is deleted.
     await _require_system_caller(x_tenant_id, x_user_id, x_execution_mode)
-
     try:
-        # 1. Remove the Security Profile 
-        await services.sec_repo.delete_profile(profile_id)
-
-        # 2. Prepare context for the pipeline
-        req_context, _ = await services.req_manager.prepare_request(
-            x_tenant_id, x_user_id, [], initial_mode="SYSTEM"
-        )
-        
-        # 3. Remove the Metadata Record 
-        # (This will safely fail if RESTRICT dependencies exist on User records!)
-        await services.action_pipeline.execute_delete("Profile", [profile_id], req_context)
-
+        req_context, _ = await services.req_manager.prepare_request(x_tenant_id, x_user_id, [], initial_mode="SYSTEM")
+        await services.identity_admin.delete_profile(profile_id, x_user_id, req_context)
         return {"status": "success", "message": f"Profile '{profile_id}' has been completely removed."}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
     except ValueError as e:
-        # Catch RESTRICT errors from the cascade engine (e.g. Users still attached to this profile)
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-async def delete_user(self, user_id: str) -> None:
-    await self._db.delete_user(user_id)
 
-async def delete_profile(self, profile_id: str) -> None:
-    await self._db.delete_profile(profile_id)

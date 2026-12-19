@@ -29,6 +29,7 @@ from foundation.storage.postgres_adapter import PostgresDatabaseAdapter
 from foundation.metadata.metadata_repository import MetadataRepository
 from foundation.metadata.metadata_schema_engine import MetadataSchemaEngine
 from foundation.flow.function_registry import FunctionRegistry
+from api.identity_admin import IdentityAdmin
 from foundation.metadata.relationship_mapper import RelationshipGraphMapper
 from foundation.security.security_repository import SecurityRepository
 from foundation.security.security_policy_core import SecurityPolicyCore
@@ -175,6 +176,10 @@ async def initialize_core_services(dsn: str) -> None:
         event_bus=services.event_bus,
         context_builder=services.context_builder
     )
+
+    # Guarded identity administration, shared by the REST endpoints and the AI tools
+    services.identity_admin = IdentityAdmin(
+        sec_repo=services.sec_repo, security_core=services.security_core, action_pipeline=services.action_pipeline)
 
     # Instantiate the listener with your repository dependencies
     identity_sync = IdentitySyncListener(

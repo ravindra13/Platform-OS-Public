@@ -16,6 +16,7 @@ from foundation.core.schema_types import RollupConfig
 from foundation.expressions.expression_sanitizer import ExpressionError, sanitize_expression
 from foundation.metadata.definition_sanitizer import (
     FieldInfo, SchemaView, check_field_name, check_object_name, check_references, detect_formula_cycle,
+    RESERVED_VIEW_KEYS, check_layout_fields, check_layout_name, check_view_id, sanitize_capabilities, sanitize_ui_config,
     field_info, find_case_collision, resolve_path, sanitize_filter_expression, sanitize_flow_expressions,
     sanitize_formula_config, sanitize_label, sanitize_picklist_config, sanitize_rule,
 )
@@ -326,6 +327,22 @@ class MetadataSchemaEngine:
         schema.validation_rules = remaining
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Deleted Validation Rule '{rule_id}' from '{object_name}'")
+
+    @_retry_on_conflict
+    async def set_flow_active(self, object_name: str, flow_id: str, active: bool) -> None:
+        """Switches a flow on/off. Deliberately does not re-validate the flow, so a legacy flow can still be switched off."""
+        schema = await self.repository.get_schema(object_name)
+        if not schema:
+            raise ValueError(f"Object '{object_name}' does not exist.")
+        for f in getattr(schema, "flows", []) or []:
+            if (f.get("flow_id") if isinstance(f, dict) else getattr(f, "flow_id", None)) == flow_id:
+                if isinstance(f, dict):
+                    f["active"] = bool(active)
+                else:
+                    f.active = bool(active)
+                await self.repository.save_schema(schema)
+                return
+        raise ValueError(f"Flow '{flow_id}' not found on '{object_name}'.")
 
     @_retry_on_conflict
     async def delete_flow(self, object_name: str, flow_id: str) -> None:
@@ -651,6 +668,12 @@ class MetadataSchemaEngine:
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
 
+        # Sanitisation gate: the layout name must be one the frontend can render, the configuration is bounded and
+        # markup-free, and the fields it lists must exist.
+        check_layout_name(layout_name)
+        sanitize_ui_config(layout_config, what=f"'{layout_name}' layout")
+        check_layout_fields(layout_config, schema.fields.keys(), what=f"'{layout_name}' layout")
+
         # Ensure the dictionary exists
         if not hasattr(schema, 'view_mappings'):
             schema.view_mappings = {}
@@ -677,6 +700,20 @@ class MetadataSchemaEngine:
 
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
+
+        # Sanitisation gate (the label is rendered into the navigation, the config by the view renderer).
+        check_view_id(view_id)
+        if view_type is not None:
+            check_layout_name(view_type)
+        if tab_label is not None:
+            tab_label = sanitize_label(tab_label, what="view label")
+        if visible_to_roles is not None:
+            visible_to_roles = sanitize_capabilities(visible_to_roles)          # same shape: a short list of plain names
+        sanitize_ui_config(view_config, what="view configuration")
+        clash = sorted(RESERVED_VIEW_KEYS & set(view_config))
+        if clash:
+            raise ValueError(f"The view configuration may not set {', '.join(clash)}; use the dedicated parameters.")
+        check_layout_fields(view_config, schema.fields.keys(), what="view")
 
         # Ensure the array exists
         if not hasattr(schema, 'saved_views'):
@@ -715,7 +752,9 @@ class MetadataSchemaEngine:
         schema = await self.repository.get_schema(object_name)
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
-            
+
+        capabilities = sanitize_capabilities(capabilities)
+
         # Bind the capabilities array to the root schema object
         schema.capabilities = capabilities
          
