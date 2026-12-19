@@ -1,0 +1,34 @@
+# ---- secrets: NEVER commit these -------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ---- Python ----------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# ---- generated at runtime: data, exports, documents ------------------------------------------
+saved_texts/
+storage/exports/
+storage/pdfs/
+*.log
+TEST-*.pdf
+
+# ---- personal scratch files ------------------------------------------------------------------
+/temp.py
+/temp2.*
+
+# ---- editors / OS ----------------------------------------------------------------------------
+.idea/
+.DS_Store
+Thumbs.db
+node_modules/
