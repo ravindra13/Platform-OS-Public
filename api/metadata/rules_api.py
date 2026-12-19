@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Header, HTTPException, Depends
 from pydantic import BaseModel
+from foundation.expressions.expression_sanitizer import ExpressionError
 from api.dependencies import services, require_system_caller
 from foundation.core.schema_types import ValidationRuleDefinition
 
@@ -61,6 +62,8 @@ async def update_validation_rule(
             error_message=req.error_message
         )
         return {"status": "Success", "message": f"Rule '{rule_id}' updated successfully."}
+    except ExpressionError as err:
+        raise HTTPException(status_code=400, detail=str(err))
     except ValueError as err:
         raise HTTPException(status_code=404, detail=str(err))
     except Exception as err:

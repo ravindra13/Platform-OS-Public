@@ -152,7 +152,9 @@ class ActionPipelineOrchestrator:
                     system_fields.append(f"{nav_property_name}.OwnerId")
 
             # # 2. NEW: Gather Lookup Filter dependencies
-            filter_expr = getattr(field_def.config, 'filter_expression', None)
+            # Lookup (REFERENCE) filters only: a rollup's filter refers to the CHILD object's fields and
+            # must not be resolved against this object (it made every save of the parent fail).
+            filter_expr = getattr(field_def.config, 'filter_expression', None) if field_def.data_type.value == 'REFERENCE' else None
             if filter_expr:
                 all_expressions.append(filter_expr)
 
@@ -215,6 +217,17 @@ class ActionPipelineOrchestrator:
                     if not await self.security_core.has_record_access(context.user.user_id, object_name, record_id, 'EDIT'):
                         raise PermissionError(f"User '{context.user.user_id}' lacks access to edit record '{record_id}'")
 
+                # --- COMPUTED FIELDS ARE ENGINE-OWNED ---
+                # Rollup values are maintained by the rollup engine, which saves in SYSTEM mode.
+                # Dependent formulas trust them (e.g. PaymentStatus is derived from AmountPaid), so a
+                # client-supplied rollup value would forge the result. USER-mode values are dropped and
+                # the stored value is kept by the hydration step below. (Formula fields are always
+                # recomputed, so a client-supplied formula value is already overwritten.)
+                if context.mode == 'USER':
+                    for _fname, _fdef in blueprint.fields.items():
+                        if _fdef.data_type.value == 'ROLLUP_SUMMARY':
+                            payload.pop(_fname, None)
+
                 # --- NEW: ENTERPRISE PAYLOAD HYDRATION ---
                 # # If this is a partial update, fill in the missing fields using the existing database record
                 # This ensures the MetadataSchemaEngine receives a complete record for validation
@@ -222,6 +235,9 @@ class ActionPipelineOrchestrator:
                     for key, value in existing_record.items():
                         if key not in payload:
                             payload[key] = value
+
+                # Reject malformed values up front, before flows, formulas and context building see them.
+                await self.schema_engine.validate_input_types(object_name, payload, blueprint)
 
                 # --- NEW: ELEVATE TO SYSTEM CONTEXT SAFELY ---
                 # Clone the context to prevent cross-record race conditions

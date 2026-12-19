@@ -42,15 +42,15 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
                 deployment_errors.append(f"Invalid data type '{field['data_type']}' on {object_name}.{field_name}")
                 continue
                 
-            if field_type in (FieldType.REFERENCE, FieldType.ROLLUP_SUMMARY):
+            # Relationships/rollups are pass 2; formulas are pass 2b, once every field they may
+            # reference exists, so the schema engine can verify those references.
+            if field_type in (FieldType.REFERENCE, FieldType.ROLLUP_SUMMARY, FieldType.FORMULA):
                 continue
                 
             config = None
             if field_type == FieldType.PICKLIST:
                 config = PicklistConfig(allowed_values=field.get("allowed_values", []))
-            elif field_type == FieldType.FORMULA:
-                config = FormulaConfig(expression=field.get("expression", ""), return_type=field.get("return_type", "STRING"))
-                
+
             field_def = FieldDefinition(field_name=field_name, data_type=field_type, required=field.get("required", False), config=config)
             
             try:
@@ -62,7 +62,7 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
                     deployment_errors.append(f"Failed to add field '{field_name}' to '{object_name}': {str(e)}")
 
 
-    # --- PASS 2: Relationship Fields ---
+    # --- PASS 2: Reference (lookup / master-detail) fields ---
     for obj in app_data.get("objects", []):
         object_name = obj["object_name"]
         for field in obj.get("fields", []):
@@ -70,27 +70,16 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
                 field_type = FieldType[field["data_type"].upper()]
             except KeyError:
                 continue
-                
-            if field_type not in (FieldType.REFERENCE, FieldType.ROLLUP_SUMMARY):
+            if field_type != FieldType.REFERENCE:
                 continue
-                
-            config = None
-            if field_type == FieldType.REFERENCE:
-                config = ReferenceConfig(
-                    target_object=field["target_object"],
-                    relationship_type=RelationshipType[field.get("relationship_type", "LOOKUP").upper()],
-                    deletion_behavior=DeletionBehavior[field.get("deletion_behavior", "RESTRICT").upper()]
-                )
-            elif field_type == FieldType.ROLLUP_SUMMARY:
-                config = RollupConfig(
-                    child_object=field["child_object"],
-                    relationship_field=field["relationship_field"],
-                    operation=RollupOperation[field.get("operation", "SUM").upper()],
-                    target_field=field.get("target_field")
-                )
-                
+
+            config = ReferenceConfig(
+                target_object=field["target_object"],
+                relationship_type=RelationshipType[field.get("relationship_type", "LOOKUP").upper()],
+                deletion_behavior=DeletionBehavior[field.get("deletion_behavior", "RESTRICT").upper()]
+            )
             field_def = FieldDefinition(field_name=field["field_name"], data_type=field_type, required=field.get("required", False), config=config)
-            
+
             try:
                 await services.schema_engine.add_field(object_name, field_def)
                 admin_profile.field_permissions[f"{object_name}.{field['field_name']}"] = FieldPermission(allow_read=True, allow_update=True)
@@ -98,6 +87,51 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
                 if "already exists" not in str(e).lower() and "duplicate" not in str(e).lower():
                     deployment_errors.append(f"Failed to add relationship '{field['field_name']}' to '{object_name}': {str(e)}")
 
+    # --- PASS 2b: Computed fields (rollups and formulas) ---
+    # These verify what they reference, and they reference each other: a rollup may sum a child's formula
+    # (QuoteLine.Amount) while a parent formula uses that rollup (Quote.GSTAmount uses Subtotal). So they
+    # are resolved together, retrying until no further progress is made; whatever is left is genuinely invalid.
+    pending = []
+    for obj in app_data.get("objects", []):
+        for field in obj.get("fields", []):
+            try:
+                field_type = FieldType[field["data_type"].upper()]
+            except KeyError:
+                continue
+            if field_type in (FieldType.ROLLUP_SUMMARY, FieldType.FORMULA):
+                pending.append((obj["object_name"], field, field_type))
+
+    def build_computed_config(field, field_type):
+        if field_type == FieldType.ROLLUP_SUMMARY:
+            return RollupConfig(
+                child_object=field["child_object"],
+                relationship_field=field["relationship_field"],
+                operation=RollupOperation[field.get("operation", "SUM").upper()],
+                target_field=field.get("target_field")
+            )
+        return FormulaConfig(expression=field.get("expression", ""), return_type=field.get("return_type", "STRING"))
+
+    while pending:
+        still_pending, reasons = [], {}
+        for object_name, field, field_type in pending:
+            try:
+                field_def = FieldDefinition(
+                    field_name=field["field_name"], data_type=field_type,
+                    required=field.get("required", False), config=build_computed_config(field, field_type)
+                )
+                await services.schema_engine.add_field(object_name, field_def)
+                admin_profile.field_permissions[f"{object_name}.{field['field_name']}"] = FieldPermission(allow_read=True, allow_update=True)
+            except Exception as e:
+                still_pending.append((object_name, field, field_type))
+                reasons[(object_name, field["field_name"])] = str(e)
+        if len(still_pending) == len(pending):   # no progress: these are genuinely invalid
+            for object_name, field, field_type in still_pending:
+                deployment_errors.append(
+                    f"Failed to add {field_type.value.lower()} '{field['field_name']}' to '{object_name}': "
+                    f"{reasons[(object_name, field['field_name'])]}"
+                )
+            break
+        pending = still_pending
 
     # --- PASS 3: Attach Logic and Views ---
     for obj in app_data.get("objects", []):

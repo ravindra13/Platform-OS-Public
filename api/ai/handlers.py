@@ -424,11 +424,31 @@ class AIToolHandlers:
             await schema_engine.create_object(object_name=object_name, label=args["label"])
 
             # 2. Add fields. Collect failures instead of ignoring them.
-            for field_config in args.get("fields", []):
+            # Order matters now that formula references are verified: plain fields and relationships
+            # first, rollups next, formulas last (formulas retry so formula->formula chains resolve).
+            def _rank(f):
+                t = str(f.get("data_type", "")).upper()
+                return 2 if t == "FORMULA" else 1 if t == "ROLLUP_SUMMARY" else 0
+            ordered_fields = sorted(args.get("fields", []), key=_rank)
+            retry_formulas = []
+            for field_config in ordered_fields:
                 field_config["object_name"] = object_name
                 result = await AIToolHandlers.add_field(field_config, schema_engine)
                 if "error" in result:
-                    failures.append(f"Field '{field_config.get('field_name')}': {result['error']}")
+                    if _rank(field_config) == 2:
+                        retry_formulas.append(field_config)
+                    else:
+                        failures.append(f"Field '{field_config.get('field_name')}': {result['error']}")
+            while retry_formulas:
+                next_round = []
+                for field_config in retry_formulas:
+                    result = await AIToolHandlers.add_field(field_config, schema_engine)
+                    if "error" in result:
+                        next_round.append((field_config, result["error"]))
+                if len(next_round) == len(retry_formulas):
+                    failures.extend(f"Field '{fc.get('field_name')}': {err}" for fc, err in next_round)
+                    break
+                retry_formulas = [fc for fc, _ in next_round]
 
             # 3. Apply permissions, same treatment
             for perm_config in args.get("permissions", []):

@@ -1,0 +1,214 @@
+# foundation/metadata/definition_sanitizer.py
+"""
+Pure (no I/O) sanitisation of metadata *definitions*: field configs, validation
+rules and flow expressions.  The schema engine calls these before anything is
+persisted, and stores the NORMALISED values they return, never the raw input.
+"""
+import difflib
+import graphlib
+import keyword
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from foundation.core.schema_types import FieldType, ReferenceConfig
+from foundation.expressions.expression_sanitizer import (
+    CONTROL_RE, ExpressionError, SanitizedExpression, require_boolean, sanitize_expression,
+    sanitize_identifier, sanitize_message,
+)
+
+NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,62}$")
+RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_\-]{0,63}$")
+FORMULA_RETURN_TYPES = {
+    "STRING", "NUMBER", "BOOLEAN", "CURRENCY", "PERCENT", "DATE", "DATETIME",
+    "TIME", "EMAIL", "PHONE", "URL", "GEOLOCATION",
+}
+MAX_PICKLIST_VALUES = 500
+MAX_FLOW_DEPTH = 20
+MAX_FLOW_STEPS = 500
+
+
+# ---- names ----------------------------------------------------------------
+def check_object_name(name: Any) -> str:
+    return sanitize_identifier(name, what="object name", pattern=NAME_RE)
+
+
+def check_field_name(name: Any) -> str:
+    name = sanitize_identifier(name, what="field name", pattern=NAME_RE)
+    if keyword.iskeyword(name):
+        raise ExpressionError(f"'{name}' is a reserved word and cannot be used as a field name.")
+    return name
+
+
+def check_rule_id(rule_id: Any) -> str:
+    return sanitize_identifier(rule_id, what="rule id", pattern=RULE_ID_RE)
+
+
+# ---- field configs --------------------------------------------------------
+def sanitize_picklist_config(config: Any) -> Dict[str, Any]:
+    values = config.get("allowed_values") if isinstance(config, dict) else None
+    if not isinstance(values, list) or not values:
+        raise ExpressionError("A PICKLIST field needs a non-empty allowed_values list.")
+    if len(values) > MAX_PICKLIST_VALUES:
+        raise ExpressionError(f"A PICKLIST can have at most {MAX_PICKLIST_VALUES} values.")
+    cleaned: List[str] = []
+    for v in values:
+        if not isinstance(v, str):
+            raise ExpressionError(f"PICKLIST values must be text, got {v!r}.")
+        v = v.strip()
+        if not v or len(v) > 255 or CONTROL_RE.search(v):
+            raise ExpressionError(f"Invalid PICKLIST value {v!r} (1-255 characters, no control characters).")
+        try:
+            v.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ExpressionError("PICKLIST value contains invalid unicode.")
+        if v in cleaned:
+            raise ExpressionError(f"Duplicate PICKLIST value '{v}'.")
+        cleaned.append(v)
+    out = dict(config)
+    out["allowed_values"] = cleaned
+    return out
+
+
+def sanitize_formula_config(config: Any) -> Tuple[Dict[str, Any], SanitizedExpression]:
+    if not isinstance(config, dict) or "expression" not in config:
+        raise ExpressionError("A FORMULA field needs an expression.")
+    s = sanitize_expression(config["expression"], kind="formula")
+    out = dict(config)
+    out["expression"] = s.normalized
+    rtype = config.get("return_type")
+    if rtype is not None:
+        if not isinstance(rtype, str) or rtype.upper() not in FORMULA_RETURN_TYPES:
+            raise ExpressionError(
+                f"Invalid formula return_type {rtype!r}. Use one of: {', '.join(sorted(FORMULA_RETURN_TYPES))}."
+            )
+        out["return_type"] = rtype.upper()
+    return out, s
+
+
+def sanitize_filter_expression(expr: Any, *, kind: str) -> Optional[str]:
+    """Optional filter (lookup / rollup).  Empty -> None, otherwise the normalised text."""
+    if expr is None or (isinstance(expr, str) and not expr.strip()):
+        return None
+    return sanitize_expression(expr, kind=kind).normalized
+
+
+# ---- schema view (for reference checks) ----------------------------------
+@dataclass(frozen=True)
+class FieldInfo:
+    data_type: FieldType
+    target_object: Optional[str] = None
+
+
+SchemaView = Dict[str, Dict[str, FieldInfo]]
+
+
+def field_info(field_def: Any) -> FieldInfo:
+    cfg = field_def.config
+    target = None
+    if field_def.data_type == FieldType.REFERENCE and cfg:
+        target = cfg.get("target_object") if isinstance(cfg, dict) else getattr(cfg, "target_object", None)
+    return FieldInfo(field_def.data_type, target)
+
+
+def _suggest(name: str, candidates) -> str:
+    close = difflib.get_close_matches(name, list(candidates), n=1)
+    return f" Did you mean '{close[0]}'?" if close else ""
+
+
+def resolve_path(view: SchemaView, object_name: str, path: str) -> FieldInfo:
+    """Mirrors QueryParser: a segment is a field name, or a reference field name minus its 'Id' suffix."""
+    parts = path.split(".")
+    current = object_name
+    info: Optional[FieldInfo] = None
+    for i, seg in enumerate(parts):
+        fields = view.get(current)
+        if fields is None:
+            raise ExpressionError(f"Cannot resolve '{path}': object '{current}' does not exist.")
+        actual = seg if seg in fields else (f"{seg}Id" if f"{seg}Id" in fields else None)
+        if actual is None:
+            raise ExpressionError(f"Unknown field '{seg}' on '{current}' (in '{path}').{_suggest(seg, fields)}")
+        info = fields[actual]
+        if i < len(parts) - 1:
+            if info.data_type != FieldType.REFERENCE or not info.target_object:
+                raise ExpressionError(f"'{seg}' on '{current}' is not a reference, so '{path}' cannot go through it.")
+            current = info.target_object
+    return info
+
+
+def check_references(view: SchemaView, object_name: str, s: SanitizedExpression) -> Dict[str, FieldType]:
+    """Every field the expression mentions must exist.  Returns path -> FieldType."""
+    types: Dict[str, FieldType] = {}
+    problems: List[str] = []
+    for ident in sorted(s.identifiers):
+        try:
+            types[ident] = resolve_path(view, object_name, ident).data_type
+        except ExpressionError as exc:
+            problems.append(str(exc))
+    if problems:
+        raise ExpressionError(" ".join(problems))
+    return types
+
+
+def detect_formula_cycle(formulas: Dict[str, SanitizedExpression]) -> None:
+    """A formula chain that loops would block EVERY save of the object at runtime."""
+    graph = {
+        name: {i for i in s.identifiers if "." not in i and i in formulas}
+        for name, s in formulas.items()
+    }
+    try:
+        tuple(graphlib.TopologicalSorter(graph).static_order())
+    except graphlib.CycleError as exc:
+        cycle = " -> ".join(exc.args[1]) if len(exc.args) > 1 else "?"
+        raise ExpressionError(f"Circular formula dependency: {cycle}.")
+
+
+# ---- validation rules -----------------------------------------------------
+def sanitize_rule(
+    rule_id: Any, expr: Any, message: Any,
+    *, object_name: Optional[str] = None, view: Optional[SchemaView] = None,
+) -> Tuple[str, str, str]:
+    rid = check_rule_id(rule_id)
+    s = sanitize_expression(expr, kind="validation rule condition")
+    type_of: Optional[Callable[[str], Any]] = None
+    if view is not None and object_name is not None:
+        types = check_references(view, object_name, s)
+        type_of = types.get
+    require_boolean(s, type_of)
+    return rid, s.normalized, sanitize_message(message, what="validation rule error message")
+
+
+# ---- flows ----------------------------------------------------------------
+def _get(obj: Any, key: str, default=None):
+    return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+
+def sanitize_flow_expressions(flow_def: Any) -> None:
+    """Normalise (in place) every text expression inside a flow: branch conditions and variable formulas."""
+    count = 0
+
+    def walk(steps: Any, depth: int) -> None:
+        nonlocal count
+        if depth > MAX_FLOW_DEPTH:
+            raise ExpressionError(f"Flow is nested too deeply (more than {MAX_FLOW_DEPTH} levels).")
+        for step in steps or []:
+            count += 1
+            if count > MAX_FLOW_STEPS:
+                raise ExpressionError(f"Flow has too many steps (more than {MAX_FLOW_STEPS}).")
+            cfg = _get(step, "config") or {}
+            if _get(step, "function_name") == "LOGICAL_BRANCH" and isinstance(cfg.get("condition"), str):
+                cfg["condition"] = sanitize_expression(
+                    cfg["condition"], kind=f"flow step '{_get(step, 'step_id', '?')}' condition"
+                ).normalized
+            for child in ("true_steps", "false_steps", "loop_steps"):
+                walk(_get(step, child), depth + 1)
+
+    walk(_get(flow_def, "steps"), 1)
+    for var in _get(flow_def, "variables") or []:
+        expr = _get(var, "expression")
+        if expr:
+            norm = sanitize_expression(expr, kind=f"flow variable '{_get(var, 'name', '?')}' expression").normalized
+            if isinstance(var, dict):
+                var["expression"] = norm
+            else:
+                var.expression = norm

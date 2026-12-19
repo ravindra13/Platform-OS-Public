@@ -1,8 +1,11 @@
 # foundation/expressions/expression_evaluator.py
 import ast
+import math
 import operator
 from datetime import datetime, timedelta
 from typing import Dict, Any, List
+
+from foundation.expressions.expression_sanitizer import sanitize_expression
 
 class ExpressionEvaluator:
     """Centralized, safe AST evaluator for Formulas, Workflows, and Validation Rules."""
@@ -40,7 +43,9 @@ class ExpressionEvaluator:
     @classmethod
     def evaluate(cls, expr_str: str, context: Dict[str, Any]) -> Any:
         try:
-            tree = ast.parse(expr_str, mode='eval')
+            # Strict grammar: anything the sanitizer does not allow raises here instead of
+            # silently evaluating to None (which used to make rules never fire).
+            tree = sanitize_expression(expr_str, kind="expression").tree
             return cls._eval_node(tree.body, context)
         except Exception as e:
             raise ValueError(f"Expression evaluation error on '{expr_str}': {e}")
@@ -70,7 +75,7 @@ class ExpressionEvaluator:
             extractor.visit(tree)
             filtered_paths = [p for p in extractor.paths if p not in cls.BUILTIN_FUNCTIONS]
             return filtered_paths
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError):
             return []
 
     @classmethod
@@ -105,8 +110,16 @@ class ExpressionEvaluator:
                 return resolver(node.id, context)
             return context.get(node.id)
 
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return not cls._eval_node(node.operand, context)
+        elif isinstance(node, ast.UnaryOp):
+            operand = cls._eval_node(node.operand, context)
+            if isinstance(node.op, ast.Not):
+                return not operand
+            if operand is None:
+                operand = 0
+            if isinstance(operand, str):
+                try: operand = float(operand)
+                except ValueError: raise ValueError("Cannot apply a sign to text.")
+            return -operand if isinstance(node.op, ast.USub) else +operand
 
         # elif isinstance(node, ast.BinOp):
         #     left = cls._eval_node(node.left, context)
@@ -174,7 +187,15 @@ class ExpressionEvaluator:
                 try: right = float(right)
                 except ValueError: pass
 
-            return cls.ALLOWED_OPERATORS[type(node.op)](left, right)
+            if isinstance(node.op, ast.Mult) and (isinstance(left, str) or isinstance(right, str)):
+                raise ValueError("Text cannot be multiplied.")
+
+            result = cls.ALLOWED_OPERATORS[type(node.op)](left, right)
+            if isinstance(result, float) and not math.isfinite(result):
+                raise ValueError("Calculation result is not a finite number.")
+            if isinstance(result, int) and not isinstance(result, bool) and result.bit_length() > 128:
+                raise ValueError("Calculation result is too large.")
+            return result
 
         elif isinstance(node, ast.BoolOp):
             values = [cls._eval_node(v, context) for v in node.values]

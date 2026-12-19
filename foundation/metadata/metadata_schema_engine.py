@@ -1,3 +1,4 @@
+import datetime
 from typing import Dict, Any, Optional, List
 from foundation.core.schema_types import ( FieldDefinition, ObjectDefinition, FieldType,
                                            ReferenceConfig, ValidationRuleDefinition, FlowDefinition,
@@ -5,6 +6,13 @@ from foundation.core.schema_types import ( FieldDefinition, ObjectDefinition, Fi
 from foundation.metadata.metadata_repository import MetadataRepository
 from foundation.metadata.relationship_mapper import RelationshipGraphMapper, DependencyNode
 from foundation.metadata.type_validator import FieldTypeValidator
+from foundation.core.schema_types import RollupConfig
+from foundation.expressions.expression_sanitizer import ExpressionError, sanitize_expression
+from foundation.metadata.definition_sanitizer import (
+    FieldInfo, SchemaView, check_field_name, check_object_name, check_references, detect_formula_cycle,
+    field_info, sanitize_filter_expression, sanitize_flow_expressions, sanitize_formula_config,
+    sanitize_picklist_config, sanitize_rule,
+)
 
 class MetadataSchemaEngine:
     def __init__(self, repository: MetadataRepository, graph_mapper: RelationshipGraphMapper):
@@ -40,6 +48,7 @@ class MetadataSchemaEngine:
         print("[Schema Engine] Relationship Graph Bootstrapped.")
 
     async def create_object(self, object_name: str, label: str, enable_rls: bool = True, has_owner: bool = True) -> ObjectDefinition:
+        check_object_name(object_name)
         existing = await self.repository.get_schema(object_name)
         if existing:
             raise ValueError(f"Object {object_name} already exists in the Foundation.")
@@ -119,6 +128,17 @@ class MetadataSchemaEngine:
         if not schema:
             raise ValueError(f"Cannot add field. Object {object_name} does not exist.")
 
+        # --- SANITISATION GATE: nothing reaches the repository un-sanitised ---
+        check_field_name(field_def.field_name)
+        existing = schema.fields.get(field_def.field_name)
+        if existing is not None and existing.is_system:
+            if existing.data_type == field_def.data_type:
+                return  # system field already present (e.g. DisplayId re-added by object creation)
+            raise ValueError(f"'{field_def.field_name}' is a system field and cannot be redefined.")
+        field_def.config = await self._sanitize_field_config(
+            object_name, schema, field_def.field_name, field_def.data_type, field_def.config
+        )
+
         if field_def.data_type == FieldType.REFERENCE and isinstance(field_def.config, ReferenceConfig):
             self.graph_mapper.register_relationship(
                 child_object=object_name,
@@ -134,6 +154,23 @@ class MetadataSchemaEngine:
     async def get_object_blueprint(self, object_name: str) -> Optional[ObjectDefinition]:
         return await self.repository.get_schema(object_name)
 
+    async def validate_input_types(self, object_name: str, payload: Dict[str, Any], schema: Optional[ObjectDefinition] = None) -> None:
+        """Early type gate: malformed values are rejected before flows, formulas or context building see them.
+
+        Computed fields (FORMULA / ROLLUP_SUMMARY) are skipped (the engine produces them); Python date objects are
+        skipped because the pipeline serialises them later; ``Id`` is validated in validate_payload.
+        """
+        schema = schema or await self.repository.get_schema(object_name)   # callers that already hold the blueprint pass it in
+        if not schema:
+            raise ValueError(f"Unknown object: {object_name}")
+        for field_name, field_def in schema.fields.items():
+            if field_name == "Id" or field_def.data_type in (FieldType.FORMULA, FieldType.ROLLUP_SUMMARY):
+                continue
+            value = payload.get(field_name)
+            if isinstance(value, (datetime.date, datetime.datetime)):
+                continue
+            FieldTypeValidator.validate(field_name, value, field_def)
+
     async def validate_payload(self, object_name: str, payload: Dict[str, Any]) -> bool:
         schema = await self.repository.get_schema(object_name)
         if not schema:
@@ -142,8 +179,15 @@ class MetadataSchemaEngine:
         for field_name, field_def in schema.fields.items():
             incoming_value = payload.get(field_name)
 
-            if field_def.required and (incoming_value is None or incoming_value == ""):
+            # Blank / whitespace-only text counts as missing for required fields.
+            if field_def.required and (
+                incoming_value is None or (isinstance(incoming_value, str) and incoming_value.strip() == "")
+            ):
                 raise ValueError(f"Validation Failed: {field_name} is required.")
+
+            if field_name == "Id" and incoming_value is not None:
+                FieldTypeValidator.validate_record_id(incoming_value)
+                continue
 
             # 2. Delegate Data Type Constraints
             FieldTypeValidator.validate(field_name, incoming_value, field_def)
@@ -158,6 +202,15 @@ class MetadataSchemaEngine:
         schema = await self.repository.get_schema(object_name)
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
+
+        if any(r.rule_id == rule.rule_id for r in schema.validation_rules):
+            raise ValueError(f"Validation rule '{rule.rule_id}' already exists on '{object_name}'.")
+
+        # --- SANITISATION GATE: only the normalised condition/message are stored ---
+        view = await self._schema_view(object_name)
+        rule.rule_id, rule.error_condition_expr, rule.error_message = sanitize_rule(
+            rule.rule_id, rule.error_condition_expr, rule.error_message, object_name=object_name, view=view
+        )
 
         schema.validation_rules.append(rule)
         await self.repository.save_schema(schema)
@@ -180,15 +233,121 @@ class MetadataSchemaEngine:
         if not target_rule:
             raise ValueError(f"Validation rule '{rule_id}' not found on '{object_name}'.")
 
-        # 2. Mutate the rule properties if new values are provided
-        if error_condition_expr is not None:
-            target_rule.error_condition_expr = error_condition_expr
-        if error_message is not None:
-            target_rule.error_message = error_message
+        # 2. Sanitise the would-be new state first; mutate only if the whole rule is acceptable
+        view = await self._schema_view(object_name)
+        _, clean_expr, clean_msg = sanitize_rule(
+            rule_id,
+            error_condition_expr if error_condition_expr is not None else target_rule.error_condition_expr,
+            error_message if error_message is not None else target_rule.error_message,
+            object_name=object_name, view=view,
+        )
+        target_rule.error_condition_expr = clean_expr
+        target_rule.error_message = clean_msg
 
         # 3. Save the mutated schema back to the repository
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Updated Validation Rule '{rule_id}' on '{object_name}'")
+
+
+    # ------------------------------------------------------------------
+    # Sanitisation helpers
+    # ------------------------------------------------------------------
+    async def _schema_view(self, object_name: str, limit: int = 40) -> SchemaView:
+        """Fields (and reference targets) of an object and everything it can navigate to."""
+        view: SchemaView = {}
+        queue = [object_name]
+        while queue and len(view) < limit:
+            name = queue.pop()
+            if name in view:
+                continue
+            schema = await self.repository.get_schema(name)
+            if not schema:
+                continue
+            view[name] = {fname: field_info(fd) for fname, fd in schema.fields.items()}
+            queue.extend(i.target_object for i in view[name].values() if i.target_object)
+        return view
+
+    async def _sanitize_field_config(self, object_name: str, schema: ObjectDefinition,
+                                     field_name: str, data_type: FieldType, config: Any) -> Any:
+        """Returns the sanitised (normalised) config for a field, or raises ExpressionError."""
+        if data_type == FieldType.FORMULA:
+            cleaned, parsed = sanitize_formula_config(config)
+            view = await self._schema_view(object_name)
+            view.setdefault(object_name, {})[field_name] = FieldInfo(FieldType.FORMULA)  # allows a clear self-reference error
+            check_references(view, object_name, parsed)
+
+            formulas = {}
+            for fname, fd in schema.fields.items():
+                if fname != field_name and fd.data_type == FieldType.FORMULA and isinstance(fd.config, dict) and "expression" in fd.config:
+                    try:
+                        formulas[fname] = sanitize_expression(fd.config["expression"], kind="formula")
+                    except ExpressionError:
+                        continue  # legacy bad formula: surfaced by validate_object_expressions()
+            formulas[field_name] = parsed
+            detect_formula_cycle(formulas)
+            return cleaned
+
+        if data_type == FieldType.PICKLIST:
+            return sanitize_picklist_config(config)
+
+        if data_type == FieldType.REFERENCE:
+            if not isinstance(config, ReferenceConfig):
+                raise ExpressionError("A REFERENCE field needs a target object.")
+            check_object_name(config.target_object)
+            config.filter_expression = sanitize_filter_expression(config.filter_expression, kind="lookup filter")
+            return config
+
+        if data_type == FieldType.ROLLUP_SUMMARY:
+            if not isinstance(config, RollupConfig):
+                raise ExpressionError("A ROLLUP_SUMMARY field needs a rollup configuration.")
+            config.filter_expression = sanitize_filter_expression(config.filter_expression, kind="rollup filter")
+            child = await self.repository.get_schema(config.child_object)
+            if not child:
+                raise ExpressionError(f"Rollup child object '{config.child_object}' does not exist.")
+            link = child.fields.get(config.relationship_field)
+            if not link or link.data_type != FieldType.REFERENCE:
+                raise ExpressionError(f"'{config.relationship_field}' on '{config.child_object}' is not a REFERENCE field.")
+            if field_info(link).target_object != object_name:
+                raise ExpressionError(f"'{config.child_object}.{config.relationship_field}' does not point to '{object_name}'.")
+            if config.operation.value != "COUNT" and config.target_field not in child.fields:
+                raise ExpressionError(f"Rollup target field '{config.target_field}' does not exist on '{config.child_object}'.")
+            if config.filter_expression:
+                view = await self._schema_view(config.child_object)
+                check_references(view, config.child_object, sanitize_expression(config.filter_expression, kind="rollup filter"))
+            return config
+
+        return config
+
+    async def validate_object_expressions(self, object_name: str) -> List[str]:
+        """Re-checks everything already stored on an object. Returns human-readable problems (empty = clean)."""
+        schema = await self.repository.get_schema(object_name)
+        if not schema:
+            return [f"Object '{object_name}' does not exist."]
+        problems: List[str] = []
+        view = await self._schema_view(object_name)
+        formulas = {}
+        for fname, fd in schema.fields.items():
+            try:
+                if fd.data_type == FieldType.FORMULA and isinstance(fd.config, dict) and "expression" in fd.config:
+                    _, parsed = sanitize_formula_config(fd.config)
+                    check_references(view, object_name, parsed)
+                    formulas[fname] = parsed
+                elif fd.data_type == FieldType.REFERENCE and isinstance(fd.config, ReferenceConfig):
+                    sanitize_filter_expression(fd.config.filter_expression, kind="lookup filter")
+                elif fd.data_type == FieldType.ROLLUP_SUMMARY and isinstance(fd.config, RollupConfig):
+                    sanitize_filter_expression(fd.config.filter_expression, kind="rollup filter")
+            except ExpressionError as exc:
+                problems.append(f"{object_name}.{fname}: {exc}")
+        try:
+            detect_formula_cycle(formulas)
+        except ExpressionError as exc:
+            problems.append(f"{object_name}: {exc}")
+        for rule in schema.validation_rules:
+            try:
+                sanitize_rule(rule.rule_id, rule.error_condition_expr, rule.error_message, object_name=object_name, view=view)
+            except ExpressionError as exc:
+                problems.append(f"{object_name} rule {rule.rule_id}: {exc}")
+        return problems
 
     def evaluate_deletion_impact(self, object_name: str) -> List[DependencyNode]:
         dependencies = self.graph_mapper.get_dependencies(object_name)
@@ -220,6 +379,8 @@ class MetadataSchemaEngine:
         schema = await self.repository.get_schema(object_name)
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
+
+        sanitize_flow_expressions(flow_def)   # normalises branch conditions / variable formulas in place
 
         # Ensure the flows array exists
         if not hasattr(schema, 'flows'):
@@ -299,7 +460,10 @@ class MetadataSchemaEngine:
 
         # 2. Update complex configurations if provided
         if config is not None:
-            field_def.config = config
+            field_def.config = await self._sanitize_field_config(
+                object_name, schema, field_name, field_def.data_type, config
+            )
+            config = field_def.config
 
             # If modifying a Reference field, ensure the graph mapper tracks the new relationship
             if field_def.data_type == FieldType.REFERENCE and isinstance(config, ReferenceConfig):
