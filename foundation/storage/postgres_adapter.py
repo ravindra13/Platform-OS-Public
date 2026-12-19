@@ -1,4 +1,5 @@
 import asyncpg
+from typing import Optional
 from foundation.core.database_adapter import DatabaseAdapter
 
 # # Import the new mixins
@@ -123,6 +124,29 @@ class PostgresDatabaseAdapter(
         conn = await self.pool.acquire()
         await conn.execute("BEGIN;")
         self.active_transactions[tx_id] = conn
+
+    # --- savepoints: one failed record must not poison (or leave residue in) the surrounding transaction ---
+    _sp_counter = 0
+
+    async def savepoint(self, tx_id: str) -> Optional[str]:
+        conn = self.active_transactions.get(tx_id)
+        if conn is None:
+            return None
+        PostgresDatabaseAdapter._sp_counter += 1
+        name = f"sp_{PostgresDatabaseAdapter._sp_counter}"
+        await conn.execute(f"SAVEPOINT {name};")
+        return name
+
+    async def rollback_to_savepoint(self, tx_id: str, name: Optional[str]) -> None:
+        conn = self.active_transactions.get(tx_id)
+        if conn is not None and name:
+            await conn.execute(f"ROLLBACK TO SAVEPOINT {name};")
+            await conn.execute(f"RELEASE SAVEPOINT {name};")
+
+    async def release_savepoint(self, tx_id: str, name: Optional[str]) -> None:
+        conn = self.active_transactions.get(tx_id)
+        if conn is not None and name:
+            await conn.execute(f"RELEASE SAVEPOINT {name};")
 
     async def commit_transaction(self, tx_id: str) -> None:
         conn = self.active_transactions.pop(tx_id, None)

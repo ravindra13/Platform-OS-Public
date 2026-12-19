@@ -53,6 +53,8 @@ async def create_new_object(
 ):
     if x_execution_mode != 'SYSTEM':
         raise HTTPException(status_code=403, detail="Only SYSTEM / Admin mode can create objects.")
+    if isinstance(req.object_name, str) and req.object_name.lower().startswith("sys_"):
+        raise HTTPException(status_code=400, detail="Object names starting with 'sys_' are reserved for platform capabilities.")
 
     try:
         await services.schema_engine.create_object(req.object_name, req.label)
@@ -147,6 +149,7 @@ class FieldCreationRequest(BaseModel):
 
     # # FORMULA fields
     expression: Optional[str] = None
+    return_type: Optional[str] = None      # NUMBER / CURRENCY / BOOLEAN / DATE ...; the result is checked against it
 
     # # ROLLUP_SUMMARY fields
     child_object: Optional[str] = None
@@ -192,7 +195,7 @@ async def add_object_field(
         elif field_type_enum == FieldType.FORMULA:
             if not req.expression:
                 raise ValueError("expression is required for FORMULA fields.")
-            config = FormulaConfig(expression=req.expression)
+            config = FormulaConfig(expression=req.expression, **({"return_type": req.return_type} if req.return_type else {}))
 
         elif field_type_enum == FieldType.ROLLUP_SUMMARY:
             if not req.child_object or not req.relationship_field or not req.operation:

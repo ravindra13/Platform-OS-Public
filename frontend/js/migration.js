@@ -202,11 +202,13 @@ function renderJobs(jobs) {
     container.innerHTML = jobs.map(job => {
         const isComplete = job.status === 'COMPLETED';
         const isFailed = job.status === 'FAILED';
+        const isPartial = job.status === 'COMPLETED_WITH_ERRORS';
         const isExport = job.job_type === 'EXPORT' || job.job_type === 'BULK_EXPORT';
         
         let statusColor = 'text-amber-500 bg-amber-50'; 
         if (isComplete) statusColor = 'text-emerald-500 bg-emerald-50';
         if (isFailed) statusColor = 'text-rose-500 bg-rose-50';
+        if (isPartial) statusColor = 'text-orange-600 bg-orange-50';
 
         return `
             <div class="p-3 bg-white border border-slate-200 rounded-lg shadow-sm flex items-center justify-between mb-2">

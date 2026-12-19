@@ -1,23 +1,61 @@
+import asyncio
 import datetime
-from typing import Dict, Any, Optional, List
+import functools
+import random
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from foundation.core.schema_types import ( FieldDefinition, ObjectDefinition, FieldType,
                                            ReferenceConfig, ValidationRuleDefinition, FlowDefinition,
                                            RelationshipType, DeletionBehavior )
 from foundation.metadata.metadata_repository import MetadataRepository
 from foundation.metadata.relationship_mapper import RelationshipGraphMapper, DependencyNode
+from foundation.core.errors import SchemaConflictError
+from foundation.metadata.dependency_scanner import field_dependents, object_dependents
+from foundation.metadata.flow_validator import validate_flow_definition, referenced_objects
 from foundation.metadata.type_validator import FieldTypeValidator
 from foundation.core.schema_types import RollupConfig
 from foundation.expressions.expression_sanitizer import ExpressionError, sanitize_expression
 from foundation.metadata.definition_sanitizer import (
     FieldInfo, SchemaView, check_field_name, check_object_name, check_references, detect_formula_cycle,
-    field_info, sanitize_filter_expression, sanitize_flow_expressions, sanitize_formula_config,
-    sanitize_picklist_config, sanitize_rule,
+    field_info, find_case_collision, resolve_path, sanitize_filter_expression, sanitize_flow_expressions,
+    sanitize_formula_config, sanitize_label, sanitize_picklist_config, sanitize_rule,
 )
 
+_MAX_SCHEMA_RETRIES = 8
+
+
+def _cfg_get(config: Any, key: str):
+    if config is None:
+        return None
+    return config.get(key) if isinstance(config, dict) else getattr(config, key, None)
+
+
+def _retry_on_conflict(fn):
+    """
+    Metadata edits are read-modify-write on one JSON document. The storage layer refuses a write that is
+    based on a stale revision (SchemaConflictError); the whole edit is simply re-run on fresh data, so
+    concurrent edits are serialised instead of silently overwriting each other.
+    """
+    @functools.wraps(fn)
+    async def wrapper(self, *args, **kwargs):
+        for attempt in range(_MAX_SCHEMA_RETRIES):
+            try:
+                return await fn(self, *args, **kwargs)
+            except SchemaConflictError:
+                if attempt == _MAX_SCHEMA_RETRIES - 1:
+                    raise ValueError("The object was modified concurrently by other changes; please retry.")
+                await asyncio.sleep(random.uniform(0.005, 0.04) * (attempt + 1))
+    return wrapper
+
+
 class MetadataSchemaEngine:
-    def __init__(self, repository: MetadataRepository, graph_mapper: RelationshipGraphMapper):
+    def __init__(self, repository: MetadataRepository, graph_mapper: RelationshipGraphMapper,
+                 flow_function_names: Optional[Callable[[], Iterable[str]]] = None):
         self.repository = repository
         self.graph_mapper = graph_mapper # Injected dependency
+        # Names of the executable flow step functions. Injected by the composition root so that this package
+        # does not depend on the flow package; evaluated on every use because plugins register functions late.
+        # None = the caller cannot say, so function names are not judged at definition time.
+        self._flow_function_names = flow_function_names
 
     async def bootstrap_relationships(self) -> None:
         """
@@ -49,9 +87,13 @@ class MetadataSchemaEngine:
 
     async def create_object(self, object_name: str, label: str, enable_rls: bool = True, has_owner: bool = True) -> ObjectDefinition:
         check_object_name(object_name)
+        label = sanitize_label(label, what="object label")
         existing = await self.repository.get_schema(object_name)
         if existing:
             raise ValueError(f"Object {object_name} already exists in the Foundation.")
+        clash = find_case_collision(object_name, await self.repository.list_schemas())
+        if clash:
+            raise ValueError(f"Object '{object_name}' clashes with existing object '{clash}' (object names are case-insensitive).")
 
         new_object = ObjectDefinition(
             object_name=object_name,
@@ -120,9 +162,12 @@ class MetadataSchemaEngine:
         )
         new_object.fields['SystemModstamp'] = FieldDefinition(field_name='SystemModstamp', data_type=FieldType.DATETIME, required=False, is_system=True)
 
-        await self.repository.save_schema(new_object)
+        # Atomic: two concurrent creates of the same name cannot both succeed.
+        if not await self.repository.create_schema(new_object):
+            raise ValueError(f"Object {object_name} already exists in the Foundation.")
         return new_object
 
+    @_retry_on_conflict
     async def add_field(self, object_name: str, field_def: FieldDefinition) -> None:
         schema = await self.repository.get_schema(object_name)
         if not schema:
@@ -135,6 +180,15 @@ class MetadataSchemaEngine:
             if existing.data_type == field_def.data_type:
                 return  # system field already present (e.g. DisplayId re-added by object creation)
             raise ValueError(f"'{field_def.field_name}' is a system field and cannot be redefined.")
+        if existing is None:
+            clash = find_case_collision(field_def.field_name, schema.fields.keys())
+            if clash:
+                raise ValueError(f"Field '{field_def.field_name}' clashes with existing field '{clash}' (field names are case-insensitive).")
+            self._check_navigation_clash(schema, field_def)
+        elif existing.data_type != field_def.data_type:
+            raise ValueError(
+                f"Field '{field_def.field_name}' is defined as {existing.data_type.value}; changing the data type of "
+                f"an existing field is not supported (existing records would become invalid). Delete the field first.")
         field_def.config = await self._sanitize_field_config(
             object_name, schema, field_def.field_name, field_def.data_type, field_def.config
         )
@@ -150,6 +204,16 @@ class MetadataSchemaEngine:
         schema.fields[field_def.field_name] = field_def
         await self.repository.save_schema(schema)
         print(f"[Foundation] Field '{field_def.field_name}' added to '{object_name}'.")
+
+    @staticmethod
+    def _check_navigation_clash(schema: ObjectDefinition, field_def: FieldDefinition) -> None:
+        """``BuyerId`` (reference) is navigated as ``Buyer`` in expressions, so a plain field ``Buyer`` would be ambiguous."""
+        name = field_def.field_name
+        if field_def.data_type == FieldType.REFERENCE and name.endswith("Id") and name[:-2] in schema.fields:
+            raise ValueError(f"Reference '{name}' would be navigated as '{name[:-2]}', which is already a field of '{schema.object_name}'.")
+        other = schema.fields.get(f"{name}Id")
+        if other is not None and other.data_type == FieldType.REFERENCE:
+            raise ValueError(f"'{name}' clashes with the navigation name of reference field '{name}Id'.")
 
     async def get_object_blueprint(self, object_name: str) -> Optional[ObjectDefinition]:
         return await self.repository.get_schema(object_name)
@@ -196,6 +260,7 @@ class MetadataSchemaEngine:
 
     # Add this method to MetadataSchemaEngine inside foundation/metadata/metadata_schema_engine.py
 
+    @_retry_on_conflict
     async def add_validation_rule(
         self, object_name: str, rule: ValidationRuleDefinition
     ) -> None:
@@ -216,6 +281,7 @@ class MetadataSchemaEngine:
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Added Validation Rule '{rule.rule_id}' to object '{object_name}'")
 
+    @_retry_on_conflict
     async def update_validation_rule(
         self,
         object_name: str,
@@ -248,6 +314,31 @@ class MetadataSchemaEngine:
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Updated Validation Rule '{rule_id}' on '{object_name}'")
 
+
+    @_retry_on_conflict
+    async def delete_validation_rule(self, object_name: str, rule_id: str) -> None:
+        schema = await self.repository.get_schema(object_name)
+        if not schema:
+            raise ValueError(f"Object '{object_name}' does not exist.")
+        remaining = [r for r in schema.validation_rules if r.rule_id != rule_id]
+        if len(remaining) == len(schema.validation_rules):
+            raise ValueError(f"Validation rule '{rule_id}' not found on '{object_name}'.")
+        schema.validation_rules = remaining
+        await self.repository.save_schema(schema)
+        print(f"[Schema Engine] Deleted Validation Rule '{rule_id}' from '{object_name}'")
+
+    @_retry_on_conflict
+    async def delete_flow(self, object_name: str, flow_id: str) -> None:
+        schema = await self.repository.get_schema(object_name)
+        if not schema:
+            raise ValueError(f"Object '{object_name}' does not exist.")
+        flows = list(getattr(schema, "flows", []) or [])
+        remaining = [f for f in flows if (f.get("flow_id") if isinstance(f, dict) else getattr(f, "flow_id", None)) != flow_id]
+        if len(remaining) == len(flows):
+            raise ValueError(f"Flow '{flow_id}' not found on '{object_name}'.")
+        schema.flows = remaining
+        await self.repository.save_schema(schema)
+        print(f"[Schema Engine] Deleted Flow '{flow_id}' from '{object_name}'")
 
     # ------------------------------------------------------------------
     # Sanitisation helpers
@@ -294,7 +385,32 @@ class MetadataSchemaEngine:
             if not isinstance(config, ReferenceConfig):
                 raise ExpressionError("A REFERENCE field needs a target object.")
             check_object_name(config.target_object)
+            if config.target_object != object_name and await self.repository.get_schema(config.target_object) is None:
+                raise ExpressionError(f"Reference target object '{config.target_object}' does not exist.")
             config.filter_expression = sanitize_filter_expression(config.filter_expression, kind="lookup filter")
+            if config.filter_expression:
+                # A lookup filter is written against the target object's fields (optionally prefixed with its name)
+                # or, for dependent lookups, the owning object's; each name must resolve somewhere.
+                parsed = sanitize_expression(config.filter_expression, kind="lookup filter")
+                target = config.target_object
+                view = await self._schema_view(target)
+                for name, extra in ((object_name, await self._schema_view(object_name)),):
+                    view.update({k: v for k, v in extra.items() if k not in view})
+                problems = []
+                for ident in sorted(parsed.identifiers):
+                    candidates = [(target, ident[len(target) + 1:] if ident.startswith(target + ".") else ident),
+                                  (object_name, ident[len(object_name) + 1:] if ident.startswith(object_name + ".") else ident)]
+                    ok = False
+                    for start, path in candidates:
+                        try:
+                            resolve_path(view, start, path); ok = True; break
+                        except ExpressionError:
+                            continue
+                    if not ok:
+                        problems.append(f"'{ident}'")
+                if problems:
+                    raise ExpressionError(f"Lookup filter refers to unknown field(s) {', '.join(problems)} "
+                                          f"(not on '{target}' or '{object_name}').")
             return config
 
         if data_type == FieldType.ROLLUP_SUMMARY:
@@ -309,11 +425,25 @@ class MetadataSchemaEngine:
                 raise ExpressionError(f"'{config.relationship_field}' on '{config.child_object}' is not a REFERENCE field.")
             if field_info(link).target_object != object_name:
                 raise ExpressionError(f"'{config.child_object}.{config.relationship_field}' does not point to '{object_name}'.")
-            if config.operation.value != "COUNT" and config.target_field not in child.fields:
-                raise ExpressionError(f"Rollup target field '{config.target_field}' does not exist on '{config.child_object}'.")
+            if config.operation.value != "COUNT":
+                if config.target_field not in child.fields:
+                    raise ExpressionError(f"Rollup target field '{config.target_field}' does not exist on '{config.child_object}'.")
+                tf = child.fields[config.target_field]
+                non_numeric = {"STRING", "BOOLEAN", "DATE", "DATETIME", "TIME", "EMAIL", "PHONE", "URL", "GEOLOCATION", "PICKLIST", "REFERENCE"}
+                bad = tf.data_type.value in non_numeric
+                if tf.data_type == FieldType.FORMULA:
+                    rt = str(_cfg_get(tf.config, "return_type") or "").upper()
+                    bad = rt in non_numeric - {"STRING"}
+                if bad:
+                    raise ExpressionError(
+                        f"Rollup {config.operation.value} needs a numeric target field, but "
+                        f"'{config.child_object}.{config.target_field}' is {tf.data_type.value}.")
             if config.filter_expression:
+                parsed_filter = sanitize_expression(config.filter_expression, kind="rollup filter")
+                if any("." in ident for ident in parsed_filter.identifiers):
+                    raise ExpressionError("A rollup filter can only use fields of the child object itself (no navigation paths).")
                 view = await self._schema_view(config.child_object)
-                check_references(view, config.child_object, sanitize_expression(config.filter_expression, kind="rollup filter"))
+                check_references(view, config.child_object, parsed_filter)
             return config
 
         return config
@@ -372,6 +502,7 @@ class MetadataSchemaEngine:
     #     await self.repository.save_schema(schema)
     #     print(f"[Schema Engine] Added Flow '{flow_def.flow_id}' to object '{object_name}'")
 
+    @_retry_on_conflict
     async def upsert_flow_definition(
         self, object_name: str, flow_def: FlowDefinition
     ) -> None:
@@ -381,6 +512,16 @@ class MetadataSchemaEngine:
             raise ValueError(f"Object '{object_name}' does not exist.")
 
         sanitize_flow_expressions(flow_def)   # normalises branch conditions / variable formulas in place
+
+        # Structural validation against the live schemas (triggers, functions, fields, required fields, ...).
+        schemas = {object_name: schema}
+        for ref in referenced_objects(flow_def):
+            if ref not in schemas:
+                other = await self.repository.get_schema(ref)
+                if other is not None:
+                    schemas[ref] = other
+        known_functions = set(self._flow_function_names()) if self._flow_function_names else None
+        validate_flow_definition(flow_def, schemas, known_functions)
 
         # Ensure the flows array exists
         if not hasattr(schema, 'flows'):
@@ -438,6 +579,7 @@ class MetadataSchemaEngine:
 
         return None
 
+    @_retry_on_conflict
     async def update_field(
         self,
         object_name: str,
@@ -500,6 +642,7 @@ class MetadataSchemaEngine:
     #     print(f"[Schema Engine] Updated system layout '{layout_name}' on '{object_name}'.")
 
 
+    @_retry_on_conflict
     async def update_system_layout(
         self, object_name: str, layout_name: str, layout_config: Dict[str, Any]
     ) -> None:
@@ -518,6 +661,7 @@ class MetadataSchemaEngine:
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Updated system layout '{layout_name}' on '{object_name}'.")
 
+    @_retry_on_conflict
     async def upsert_custom_view(
         self,
         object_name: str,
@@ -565,6 +709,7 @@ class MetadataSchemaEngine:
         await self.repository.save_schema(schema)
         print(f"[Schema Engine] Upserted custom view '{view_id}' on '{object_name}'.")
 
+    @_retry_on_conflict
     async def update_object_capabilities(self, object_name: str, capabilities: List[str]) -> None:
         """Updates the root-level capabilities (e.g., audit_trail, file_attachments) for an object."""
         schema = await self.repository.get_schema(object_name)
@@ -579,13 +724,14 @@ class MetadataSchemaEngine:
         print(f"[Schema Engine] Updated capabilities on '{object_name}': {capabilities}")
 
 
+    @_retry_on_conflict
     async def delete_field(self, object_name: str, field_name: str) -> None:
         """
         Phase-Gated Field Deletion:
-        1. Validates field existence and checks the is_system security gate.
-        2. Evaluates internal dependencies (Validation Rules).
-        3. Cleans up the Relationship Graph.
-        4. Mutates and persists the schema.
+        1. Validates field existence and the is_system gate.
+        2. Refuses if ANYTHING still depends on the field: formulas (also on other objects, through
+           navigation paths), validation rules, lookup filters, rollups, flows.
+        3. Cleans up the relationship graph, the stored values and the profile grants of the field.
         """
         schema = await self.repository.get_schema(object_name)
         if not schema:
@@ -594,31 +740,38 @@ class MetadataSchemaEngine:
         field_def = schema.fields.get(field_name)
         if not field_def:
             raise ValueError(f"Field '{field_name}' does not exist on '{object_name}'.")
-
-        # 1. HARD GATE: Protect System Fields
         if field_def.is_system:
             raise ValueError(f"Cannot delete foundational system field: {field_name}.")
 
-        # 2. INTERNAL IMPACT ANALYSIS: Block deletion if used in Validation Rules
-        for rule in schema.validation_rules:
-            # Basic text-match dependency check
-            if field_name in rule.error_condition_expr:
-                raise ValueError(
-                    f"Cannot delete field '{field_name}'. It is currently referenced in "
-                    f"Validation Rule: '{rule.rule_id}'. Please remove the dependency first."
-                )
+        schemas = {s.object_name: s for s in await self.repository.get_all_schemas()}
+        schemas[object_name] = schema
+        dependents = field_dependents(schemas, object_name, field_name)
+        if dependents:
+            raise ValueError(
+                f"Cannot delete field '{object_name}.{field_name}': it is still used by {'; '.join(dependents)}. "
+                f"Remove those dependencies first.")
 
-        # 3. GRAPH SYNC: Unregister if it is a Reference field
         if field_def.data_type == FieldType.REFERENCE:
-            self.graph_mapper.unregister_relationship(
-                child_object=object_name, 
-                child_field=field_name
-            )
+            self.graph_mapper.unregister_relationship(child_object=object_name, child_field=field_name)
 
-        # 4. MUTATE & PERSIST
         del schema.fields[field_name]
+        # Layout / view references would point at a field that no longer exists.
+        if isinstance(getattr(schema, "view_mappings", None), dict):
+            schema.view_mappings = self._strip_field_from_views(schema.view_mappings, field_name)
         await self.repository.save_schema(schema)
+        # Stored values and grants of the removed field must not outlive it (they would reappear, wrongly typed,
+        # if a field of the same name is created later).
+        await self.repository.purge_field_residue(object_name, field_name)
         print(f"[Schema Engine] Field '{field_name}' successfully deleted from '{object_name}'.")
+
+    @staticmethod
+    def _strip_field_from_views(node: Any, field_name: str) -> Any:
+        """Removes ``field_name`` from any list of field names inside a view/layout structure."""
+        if isinstance(node, dict):
+            return {k: MetadataSchemaEngine._strip_field_from_views(v, field_name) for k, v in node.items()}
+        if isinstance(node, list):
+            return [MetadataSchemaEngine._strip_field_from_views(v, field_name) for v in node if v != field_name]
+        return node
 
     async def delete_object(self, object_name: str) -> None:
         """
@@ -632,17 +785,23 @@ class MetadataSchemaEngine:
         if not schema:
             raise ValueError(f"Object '{object_name}' does not exist.")
 
-        # 1. IMPACT ANALYSIS: Check who relies on this object
-        dependencies = self.evaluate_deletion_impact(object_name)
-        
-        # 2. HARD GATE: Block if any dependency uses RESTRICT behavior
-        restrictive_deps = [dep for dep in dependencies if dep.behavior == DeletionBehavior.RESTRICT]
+        # 1. IMPACT ANALYSIS: everything outside the object that still depends on it
+        #    (reference fields of ANY deletion behaviour, rollups over it, flows writing to it, ...).
+        schemas = {s.object_name: s for s in await self.repository.get_all_schemas()}
+        dependents = object_dependents(schemas, object_name)
+        if dependents:
+            raise ValueError(
+                f"Cannot delete object '{object_name}': it is still used by {'; '.join(dependents)}. "
+                f"Remove those dependencies first.")
+
+        # 2. Legacy RESTRICT gate (kept: the in-memory graph may know relationships the scan cannot see)
+        restrictive_deps = [dep for dep in self.evaluate_deletion_impact(object_name) if dep.behavior == DeletionBehavior.RESTRICT
+                            and dep.child_object != object_name]
         if restrictive_deps:
             dep_list = ", ".join([f"{d.child_object}.{d.child_field}" for d in restrictive_deps])
             raise ValueError(
                 f"Cannot delete object '{object_name}'. It is protected by RESTRICT dependencies "
-                f"from the following fields: {dep_list}. You must delete those fields first."
-            )
+                f"from the following fields: {dep_list}. You must delete those fields first.")
 
         # 3. GRAPH SYNC: Unregister all outgoing relationships (where this object is the child)
         self.graph_mapper.unregister_object(child_object=object_name)

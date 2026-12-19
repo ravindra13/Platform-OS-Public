@@ -15,6 +15,10 @@ class ObjectFlowExecutor:
             if phase != execution_phase:
                 continue
 
+            # Switched-off flows (active = false) must not run.
+            if not (flow_def.get("active", True) if isinstance(flow_def, dict) else getattr(flow_def, "active", True)):
+                continue
+
             # --- ARCHITECTURAL FIX: RELY ON DB STATE, NOT PAYLOAD ID ---
             is_new_record = not bool(existing_record)
             trigger_evt = flow_def.get("trigger_event", "ON_CREATE_OR_UPDATE") if isinstance(flow_def, dict) else getattr(flow_def, 'trigger_event', "ON_CREATE_OR_UPDATE")

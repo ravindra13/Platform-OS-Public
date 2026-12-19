@@ -30,6 +30,21 @@ class DatabaseTransactionManager:
         # Command the adapter to lock a physical connection for this ID
         await self.db_adapter.begin_transaction(tx_id)
         return tx_id
+    # --- per-record savepoints (adapters without savepoint support degrade to "no savepoint") ---
+    async def savepoint(self, tx_id: str):
+        fn = getattr(self.db_adapter, "savepoint", None)
+        return await fn(tx_id) if fn else None
+
+    async def rollback_to_savepoint(self, tx_id: str, name) -> None:
+        fn = getattr(self.db_adapter, "rollback_to_savepoint", None)
+        if fn and name:
+            await fn(tx_id, name)
+
+    async def release_savepoint(self, tx_id: str, name) -> None:
+        fn = getattr(self.db_adapter, "release_savepoint", None)
+        if fn and name:
+            await fn(tx_id, name)
+
     async def commit(self, tx_id: str) -> None:
         await self.db_adapter.commit_transaction(tx_id)
         print(f"[DB Transaction] --- TRANSACTION {tx_id} COMMITTED SUCCESSFULLY ---\n")

@@ -83,7 +83,7 @@ class FieldTypeValidator:
 
     @classmethod
     def validate_record_id(cls, val: Any) -> None:
-        if not isinstance(val, str) or not _RECORD_ID_RE.match(val):
+        if not isinstance(val, str) or not _RECORD_ID_RE.fullmatch(val):
             raise ValueError(
                 "Validation Failed: Id must be 1-128 characters: letters, digits and . _ : @ + -, starting with a letter or digit."
             )
@@ -120,18 +120,18 @@ class FieldTypeValidator:
 
     @classmethod
     def _validate_reference(cls, name: str, val: Any, f_def: FieldDefinition):
-        if not isinstance(val, str) or not _RECORD_ID_RE.match(val):
+        if not isinstance(val, str) or not _RECORD_ID_RE.fullmatch(val):
             cls._fail(name, "a valid Reference ID (letters, digits and . _ : @ + -, max 128 characters)")
 
     # ---- semantic types ---------------------------------------------------
     @classmethod
     def _validate_email(cls, name: str, val: Any, f_def: FieldDefinition):
-        if not isinstance(val, str) or len(val) > cls.MAX_EMAIL_LENGTH or not _EMAIL_RE.match(val):
+        if not isinstance(val, str) or len(val) > cls.MAX_EMAIL_LENGTH or not _EMAIL_RE.fullmatch(val):
             cls._fail(name, "a valid EMAIL address")
 
     @classmethod
     def _validate_phone(cls, name: str, val: Any, f_def: FieldDefinition):
-        if not isinstance(val, str) or not _PHONE_RE.match(val.strip()):
+        if not isinstance(val, str) or not _PHONE_RE.fullmatch(val.strip()) or _CONTROL_ANY.search(val):
             cls._fail(name, "a valid PHONE number (digits with optional + ( ) - . and spaces)")
         digits = re.sub(r"(?:x|ext\.?)\s*\d+\s*$", "", val.strip(), flags=re.IGNORECASE)
         n = sum(ch.isdigit() for ch in digits)
@@ -152,13 +152,13 @@ class FieldTypeValidator:
 
     @classmethod
     def _validate_date(cls, name: str, val: Any, f_def: FieldDefinition):
-        m = _DATE_RE.match(val) if isinstance(val, str) else None
+        m = _DATE_RE.fullmatch(val) if isinstance(val, str) else None
         if not m or not cls._valid_date(*map(int, m.groups())):
             cls._fail(name, "a valid DATE string (YYYY-MM-DD)")
 
     @classmethod
     def _validate_datetime(cls, name: str, val: Any, f_def: FieldDefinition):
-        m = _DATETIME_RE.match(val) if isinstance(val, str) else None
+        m = _DATETIME_RE.fullmatch(val) if isinstance(val, str) else None
         ok = bool(m)
         if ok:
             y, mo, d = map(int, m.group(1).split("-"))
@@ -172,7 +172,7 @@ class FieldTypeValidator:
 
     @classmethod
     def _validate_time(cls, name: str, val: Any, f_def: FieldDefinition):
-        m = _TIME_RE.match(val) if isinstance(val, str) else None
+        m = _TIME_RE.fullmatch(val) if isinstance(val, str) else None
         if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59 or int(m.group(3) or 0) > 59:
             cls._fail(name, "a valid TIME string (HH:MM or HH:MM:SS)")
 

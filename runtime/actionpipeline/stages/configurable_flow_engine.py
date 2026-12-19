@@ -8,6 +8,7 @@ class ConfigurableFlowEngine:
 
     MAX_LOOP_ITEMS = 500
     MAX_STEPS_PER_RUN = 2000
+    EXTRA_OPERATORS = frozenset({"IS_NULL", "CONTAINS", "BEGINS_WITH", "IN"})
 
     def __init__(self, db_adapter: Any):
         self.db_adapter = db_adapter
@@ -91,11 +92,25 @@ class ConfigurableFlowEngine:
                 except ValueError: pass
 
             op_str = cond.get("operator", "==")
-            compare_fn = op_map.get(op_str, operator.eq)
+            if op_str not in op_map and op_str not in self.EXTRA_OPERATORS:
+                # An unknown operator used to fall back to "==", so a typo silently changed the logic.
+                raise ValueError(f"Unsupported flow condition operator {op_str!r}. "
+                                 f"Use one of: {', '.join(sorted(set(op_map) | self.EXTRA_OPERATORS))}.")
+            compare_fn = op_map.get(op_str)
 
+            if op_str in ("CONTAINS", "BEGINS_WITH", "IN"):
+                if left_val is None or right_val is None:
+                    results.append(False)
+                elif op_str == "IN":
+                    results.append(left_val in right_val if isinstance(right_val, (list, tuple, set)) else False)
+                elif op_str == "CONTAINS":
+                    results.append(str(right_val) in str(left_val))
+                else:
+                    results.append(str(left_val).startswith(str(right_val)))
+                continue
 
             if op_str == "IS_NULL":
-                is_actually_null = (left_val is None or left_val == "")
+                is_actually_null = (left_val is None or (isinstance(left_val, str) and left_val.strip() == ""))
                 # Default to checking for IS NULL, unless explicitly set to "false"
                 target_state = False if str(right_val).lower() == "false" else True
                 results.append(is_actually_null == target_state)
@@ -103,7 +118,11 @@ class ConfigurableFlowEngine:
             if left_val is None or right_val is None:
                 results.append(False if op_str not in ("==", "!=") else compare_fn(left_val, right_val))
             else:
-                results.append(compare_fn(left_val, right_val))
+                try:
+                    results.append(compare_fn(left_val, right_val))
+                except TypeError:
+                    # ordering text against a number (or similar) simply does not match; it is data, not a flow defect
+                    results.append(False)
 
         return all(results) if logic == "AND" else any(results)
 
@@ -136,8 +155,9 @@ class ConfigurableFlowEngine:
                     else:
                         is_true = ExpressionEvaluator.evaluate(branch_condition, context)
                 except Exception as e:
-                    print(f"[Flow Engine Warning] Failed to evaluate branch condition '{branch_condition}': {e}")
-                    is_true = False
+                    # A condition that cannot be evaluated is a defect in the flow, not a "false": silently
+                    # taking the false branch hides it and lets the save carry on as if the rule had been checked.
+                    raise RuntimeError(f"Flow step '{step_id}': cannot evaluate condition {branch_condition!r}: {e}") from e
 
                 print(f"[Flow Engine] Branch condition evaluated to: {is_true}")
 

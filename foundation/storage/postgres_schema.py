@@ -6,6 +6,7 @@ from foundation.core.schema_types import (
     RollupConfig, RollupOperation
 )
 from foundation.tenancy import require_tenant
+from foundation.core.errors import SchemaConflictError
 
 class PostgresSchemaMixin:
     """
@@ -17,7 +18,7 @@ class PostgresSchemaMixin:
 
     # --- SCHEMA OPERATIONS ---
 
-    async def save_schema(self, schema: ObjectDefinition) -> None:
+    def _schema_to_dict(self, schema: ObjectDefinition) -> Dict[str, Any]:
         # Serialize dataclass into JSON dict including validation rules AND flows
         schema_dict = {
             "object_name": schema.object_name,
@@ -65,18 +66,55 @@ class PostgresSchemaMixin:
             "enable_rls": getattr(schema, 'enable_rls', True),
 
         }
+        return schema_dict
 
+    async def save_schema(self, schema: ObjectDefinition) -> None:
+        schema_dict = self._schema_to_dict(schema)
         tenant_id = require_tenant()
-        query = """
-            INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
-            VALUES ($1, $2, $3::jsonb)
-            ON CONFLICT (tenant_id, object_name) DO UPDATE
-            SET schema_json = EXCLUDED.schema_json;
-        """
+        # Optimistic locking: a schema document is read-modify-written as a whole, so two concurrent edits
+        # would silently drop one of them. Every stored document carries a revision; a schema that was
+        # LOADED from the database (it has ``_rev``) may only overwrite the revision it was loaded at.
+        # A freshly built schema (no ``_rev``: seeding / provisioning) keeps the plain upsert behaviour.
+        loaded_rev = getattr(schema, "_rev", None)
+        new_rev = (loaded_rev or 0) + 1
+        schema_dict["_rev"] = new_rev
         async with self.pool.acquire() as conn:
-
-            await conn.execute(query, tenant_id, schema.object_name, json.dumps(schema_dict))
+            if loaded_rev is None:
+                await conn.execute("""
+                    INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
+                    VALUES ($1, $2, $3::jsonb)
+                    ON CONFLICT (tenant_id, object_name) DO UPDATE
+                    SET schema_json = EXCLUDED.schema_json;
+                """, tenant_id, schema.object_name, json.dumps(schema_dict))
+            else:
+                row = await conn.fetchrow("""
+                    UPDATE erp_schemas SET schema_json = $3::jsonb
+                    WHERE tenant_id = $1 AND object_name = $2
+                      AND COALESCE((schema_json->>'_rev')::int, 0) = $4
+                    RETURNING 1;
+                """, tenant_id, schema.object_name, json.dumps(schema_dict), loaded_rev)
+                if row is None:
+                    raise SchemaConflictError(f"Schema '{schema.object_name}' was modified concurrently (or deleted).")
+        schema._rev = new_rev
         print(f"[Postgres DB] Saved schema for '{schema.object_name}' (tenant '{tenant_id}')")
+
+    async def create_schema_if_absent(self, schema: ObjectDefinition) -> bool:
+        """Atomic create: exactly one of several concurrent creators wins. Returns False if it already exists."""
+        tenant_id = require_tenant()
+        schema_dict = self._schema_to_dict(schema)
+        schema_dict["_rev"] = 1
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                INSERT INTO erp_schemas (tenant_id, object_name, schema_json)
+                VALUES ($1, $2, $3::jsonb)
+                ON CONFLICT (tenant_id, object_name) DO NOTHING
+                RETURNING 1;
+            """, tenant_id, schema.object_name, json.dumps(schema_dict))
+        if row is None:
+            return False
+        schema._rev = 1
+        print(f"[Postgres DB] Created schema for '{schema.object_name}' (tenant '{tenant_id}')")
+        return True
 
     async def get_schema(self, object_name: str) -> Optional[ObjectDefinition]:
         tenant_id = require_tenant()
@@ -146,6 +184,7 @@ class PostgresSchemaMixin:
         obj_def.capabilities = schema_dict.get("capabilities", [])
 
         obj_def.enable_rls = schema_dict.get("enable_rls", True)
+        obj_def._rev = int(schema_dict.get("_rev", 0) or 0)   # optimistic-lock revision (see save_schema)
 
         # ---> ADD THIS DEBUG PRINT <---
         return obj_def
@@ -179,6 +218,18 @@ class PostgresSchemaMixin:
         return [row["object_name"] for row in rows]
 
 
+    async def purge_field_residue(self, object_name: str, field_name: str) -> None:
+        """A deleted field must not leave values in records or grants in profiles behind."""
+        tenant_id = require_tenant()
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE erp_records SET payload = payload - $3::text "
+                    "WHERE tenant_id = $1 AND object_name = $2 AND payload ? $3::text;", tenant_id, object_name, field_name)
+                await conn.execute(
+                    "UPDATE erp_profiles SET payload = jsonb_set(payload, '{field_permissions}', (payload->'field_permissions') - $2::text) "
+                    "WHERE tenant_id = $1 AND (payload->'field_permissions') ? $2::text;", tenant_id, f"{object_name}.{field_name}")
+
     async def delete_schema(self, object_name: str) -> None:
             """
             Executes a transactional wipe of the object's schema definition
@@ -190,6 +241,31 @@ class PostgresSchemaMixin:
             async with self.pool.acquire() as conn:
                 # Wrap in a transaction so if data wipe fails, the schema isn't orphaned
                 async with conn.transaction():
+                    # 0. Remove the residue that would otherwise outlive the object and be inherited by a
+                    #    re-created object of the same name (record ids restart, so stale shares and
+                    #    permission grants would silently apply to brand-new records):
+                    #    shares on this object's records (unless the same id also belongs to another object)...
+                    await conn.execute("""
+                        DELETE FROM record_shares s
+                        WHERE s.tenant_id = $1
+                          AND s.record_id IN (SELECT id FROM erp_records WHERE tenant_id = $1 AND object_name = $2)
+                          AND NOT EXISTS (SELECT 1 FROM erp_records o
+                                          WHERE o.tenant_id = $1 AND o.id = s.record_id AND o.object_name <> $2);
+                    """, tenant_id, object_name)
+                    #    ...and every profile's object- and field-level grants for it.
+                    await conn.execute("""
+                        UPDATE erp_profiles
+                        SET payload = jsonb_set(payload, '{object_permissions}', COALESCE((payload->'object_permissions'), '{}'::jsonb) - $2::text)
+                        WHERE tenant_id = $1 AND payload->'object_permissions' ? $2::text;
+                    """, tenant_id, object_name)
+                    await conn.execute("""
+                        UPDATE erp_profiles
+                        SET payload = jsonb_set(payload, '{field_permissions}', COALESCE((
+                            SELECT jsonb_object_agg(k, v) FROM jsonb_each(payload->'field_permissions') AS e(k, v)
+                            WHERE left(k, length($2::text) + 1) <> $2::text || '.'), '{}'::jsonb))
+                        WHERE tenant_id = $1 AND jsonb_typeof(payload->'field_permissions') = 'object';
+                    """, tenant_id, object_name)
+
                     # 1. Wipe the blueprint definition
                     await conn.execute("DELETE FROM erp_schemas WHERE tenant_id = $1 AND object_name = $2;", tenant_id, object_name)
 

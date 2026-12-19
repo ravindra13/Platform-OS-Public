@@ -78,18 +78,31 @@ class MigrationWorker:
                     mapped_row = {k: v for k, v in row.items() if v != "" and v is not None}
                 mapped_records.append(mapped_row)
 
-            # Execute batch save via ActionPipeline (preserves triggers, validation, and is_external_id upsert)
-            await self.action_pipeline.execute_save(
+            # Execute batch save via ActionPipeline (preserves triggers, validation, and is_external_id upsert).
+            # Partial success: every record is atomic on its own (savepoint), so one bad row no longer
+            # discards its good neighbours - and the outcome of each row is reported instead of ignored.
+            results = await self.action_pipeline.execute_save(
                 object_name,
                 mapped_records,
-                system_context
+                system_context,
+                allow_partial_success=True
             )
 
+            failed = [(i, r) for i, r in enumerate(results) if not r.success]
+            saved = len(results) - len(failed)
+            row_errors = [{"row": i + 2, "error": "; ".join(r.errors)[:300]} for i, r in failed[:100]]   # row 1 = header
+            if not failed:
+                status = "COMPLETED"
+            elif saved:
+                status = "COMPLETED_WITH_ERRORS"
+            else:
+                status = "FAILED"
             await self.update_job_status(
                 tenant_id,
                 job_id,
-                "COMPLETED",
-                {"total_rows": len(records), "processed_rows": len(mapped_records)}
+                status,
+                {"total_rows": len(records), "processed_rows": saved, "failed_rows": len(failed),
+                 "errors": row_errors, "errors_truncated": len(failed) > len(row_errors)}
             )
 
         except Exception as e:

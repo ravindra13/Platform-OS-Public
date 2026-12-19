@@ -1,4 +1,5 @@
-from typing import Dict, Any
+import copy
+from typing import Dict, Any, List
 from fastapi import APIRouter, HTTPException, Depends
 from api.dependencies import services, require_system_caller
 from foundation.core.schema_types import (
@@ -9,11 +10,15 @@ from foundation.core.schema_types import (
 from foundation.core.security_types import ObjectPermission, FieldPermission
 
 from foundation.flow.flow_parser import FlowParser
+from foundation.expressions.expression_sanitizer import ExpressionError
+from foundation.metadata.definition_sanitizer import (
+    check_field_name, check_object_name, sanitize_formula_config, sanitize_label, sanitize_picklist_config,
+)
 
 # This router now handles traditional package imports
 router = APIRouter(prefix="/orchestrate", tags=["App Deployment"])
 
-async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
+async def _deploy_manifest_body(app_data: Dict[str, Any]) -> Dict[str, Any]:
     admin_profile = await services.sec_repo.get_profile('PROF-ADMIN')
     created_objects = []
     deployment_errors = [] 
@@ -107,7 +112,8 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
                 child_object=field["child_object"],
                 relationship_field=field["relationship_field"],
                 operation=RollupOperation[field.get("operation", "SUM").upper()],
-                target_field=field.get("target_field")
+                target_field=field.get("target_field"),
+                filter_expression=field.get("filter_expression")
             )
         return FormulaConfig(expression=field.get("expression", ""), return_type=field.get("return_type", "STRING"))
 
@@ -191,12 +197,148 @@ async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
 
             await services.schema_engine.repository.save_schema(schema)
 
-    await services.sec_repo.save_profile(admin_profile)
-
     if deployment_errors:
-        raise ValueError(f"Deployment completed with errors: {deployment_errors}")
+        raise ValueError(f"Deployment failed: {deployment_errors}")
 
+    await services.sec_repo.save_profile(admin_profile)
     return {"status": "Success", "deployed_objects": created_objects}
+
+
+# ---------------------------------------------------------------------------------------------------------
+# All-or-nothing deployment
+# ---------------------------------------------------------------------------------------------------------
+async def validate_manifest(app_data: Any) -> List[str]:
+    """Structural validation of the WHOLE manifest before anything is changed. Returns every problem found."""
+    problems: List[str] = []
+    if not isinstance(app_data, dict):
+        return ["The manifest must be a JSON object."]
+    objects = app_data.get("objects", [])
+    if not isinstance(objects, list):
+        return ["'objects' must be a list."]
+
+    existing = set(await services.schema_engine.repository.list_schemas())
+    manifest_names: List[str] = []
+    for i, obj in enumerate(objects):
+        if not isinstance(obj, dict) or not isinstance(obj.get("object_name"), str):
+            problems.append(f"objects[{i}]: needs an 'object_name'.")
+            continue
+        manifest_names.append(obj["object_name"])
+    names = existing | set(manifest_names)
+
+    seen_objects: set = set()
+    for i, obj in enumerate(objects):
+        if not isinstance(obj, dict) or not isinstance(obj.get("object_name"), str):
+            continue
+        oname = obj["object_name"]
+        try:
+            check_object_name(oname)
+            if obj.get("label") is not None:
+                sanitize_label(obj["label"], what="object label")
+        except ExpressionError as exc:
+            problems.append(f"object '{oname}': {exc}")
+        if oname in seen_objects:
+            problems.append(f"object '{oname}' appears more than once in the manifest.")
+        seen_objects.add(oname)
+
+        fields = obj.get("fields", [])
+        if not isinstance(fields, list):
+            problems.append(f"object '{oname}': 'fields' must be a list.")
+            continue
+        seen_fields: set = set()
+        for j, f in enumerate(fields):
+            if not isinstance(f, dict):
+                problems.append(f"{oname}.fields[{j}]: must be an object.")
+                continue
+            fname, dtype = f.get("field_name"), f.get("data_type")
+            where = f"{oname}.{fname}"
+            try:
+                check_field_name(fname)
+            except ExpressionError as exc:
+                problems.append(f"{oname}.fields[{j}]: {exc}")
+                continue
+            if fname in seen_fields:
+                problems.append(f"{where}: defined twice.")
+            seen_fields.add(fname)
+            if not isinstance(dtype, str) or dtype.upper() not in FieldType.__members__:
+                problems.append(f"{where}: invalid data type {dtype!r}.")
+                continue
+            ft = FieldType[dtype.upper()]
+            try:
+                if ft == FieldType.PICKLIST:
+                    sanitize_picklist_config({"allowed_values": f.get("allowed_values")})
+                elif ft == FieldType.FORMULA:
+                    sanitize_formula_config({"expression": f.get("expression", ""), "return_type": f.get("return_type")})
+                elif ft == FieldType.REFERENCE:
+                    tgt = f.get("target_object")
+                    if tgt not in names:
+                        problems.append(f"{where}: references unknown object {tgt!r}.")
+                    if str(f.get("relationship_type", "LOOKUP")).upper() not in RelationshipType.__members__:
+                        problems.append(f"{where}: invalid relationship_type {f.get('relationship_type')!r}.")
+                    if str(f.get("deletion_behavior", "RESTRICT")).upper() not in DeletionBehavior.__members__:
+                        problems.append(f"{where}: invalid deletion_behavior {f.get('deletion_behavior')!r}.")
+                elif ft == FieldType.ROLLUP_SUMMARY:
+                    for key in ("child_object", "relationship_field"):
+                        if not f.get(key):
+                            problems.append(f"{where}: a rollup needs '{key}'.")
+                    if str(f.get("operation", "SUM")).upper() not in RollupOperation.__members__:
+                        problems.append(f"{where}: invalid rollup operation {f.get('operation')!r}.")
+                    if f.get("child_object") and f["child_object"] not in names:
+                        problems.append(f"{where}: rollup child object {f['child_object']!r} does not exist.")
+            except ExpressionError as exc:
+                problems.append(f"{where}: {exc}")
+    return problems
+
+
+async def _snapshot(object_names: List[str]) -> Dict[str, Any]:
+    """Current definition (deep copy) of every object the manifest touches; None = does not exist yet."""
+    repo = services.schema_engine.repository
+    return {n: copy.deepcopy(await repo.get_schema(n)) for n in object_names}
+
+
+async def _restore(snapshots: Dict[str, Any]) -> None:
+    """Compensating rollback: put every touched object back exactly as it was before the failed deployment."""
+    repo = services.schema_engine.repository
+    graph = services.schema_engine.graph_mapper
+    for name, before in snapshots.items():
+        try:
+            current = await repo.get_schema(name)
+            if before is None:
+                if current is not None:
+                    graph.unregister_object(child_object=name)
+                    await repo.delete_schema(name)
+                continue
+            if current is not None:
+                before._rev = getattr(current, "_rev", 0)          # pass the optimistic lock: we are the newest writer
+            await repo.save_schema(before)
+            graph.unregister_object(child_object=name)
+            for fname, fd in before.fields.items():
+                if fd.data_type == FieldType.REFERENCE and fd.config:
+                    cfg = fd.config
+                    graph.register_relationship(
+                        child_object=name, child_field=fname,
+                        target_object=cfg.get("target_object") if isinstance(cfg, dict) else cfg.target_object,
+                        behavior=cfg.get("deletion_behavior") if isinstance(cfg, dict) else cfg.deletion_behavior)
+        except Exception as exc:                                    # keep restoring the others
+            print(f"[Deploy] WARNING: could not restore '{name}' after a failed deployment: {exc}")
+
+
+async def deploy_manifest(app_data: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Deploys a manifest all-or-nothing: the whole manifest is validated first (nothing is touched if it is
+    malformed), and if anything still fails during deployment every object it touched is restored.
+    """
+    problems = await validate_manifest(app_data)
+    if problems:
+        shown = problems[:15]
+        raise ValueError("Manifest rejected, nothing was deployed: " + " | ".join(shown)
+                         + (f" (+{len(problems) - 15} more)" if len(problems) > 15 else ""))
+    names = [o["object_name"] for o in app_data.get("objects", [])]
+    snapshots = await _snapshot(names)
+    try:
+        return await _deploy_manifest_body(app_data)
+    except BaseException:
+        await _restore(snapshots)
+        raise
 
 @router.post("/import")
 async def import_app_from_api(app_data: Dict[str, Any], _: None = Depends(require_system_caller)):

@@ -1,4 +1,6 @@
+import contextvars
 import datetime
+import re
 from typing import List, Dict, Any
 
 from runtime.actionpipeline.runtime_types import SaveResult, DeleteResult
@@ -23,6 +25,13 @@ from runtime.actionpipeline.stages.rollup_engine import RollupSummaryEngine
 
 from runtime.shared.context_builder import ExpressionContextBuilder
 from runtime.events.event_bus import EventBus
+
+# A flow that modifies/creates records re-enters the pipeline, and so does a rollup updating its parent.
+# Without a bound, a flow that re-triggers itself (or two flows that create each other's records) recurses
+# until the process runs out of memory. Nesting deeper than this is always a configuration mistake.
+MAX_SAVE_DEPTH = 8
+_save_depth: "contextvars.ContextVar[int]" = contextvars.ContextVar("erp_save_depth", default=0)
+
 
 class ActionPipelineOrchestrator:
     """
@@ -113,6 +122,42 @@ class ActionPipelineOrchestrator:
         context: RequestContext,
         tx_id: str
     ) -> List[SaveResult]:
+        """Depth-guarded entry point: flows and rollups re-enter here, so the nesting must be bounded."""
+        depth = _save_depth.get()
+        if depth >= MAX_SAVE_DEPTH:
+            raise RuntimeError(
+                f"Maximum nested save depth ({MAX_SAVE_DEPTH}) exceeded while saving '{object_name}': "
+                f"a flow or rollup is re-triggering itself (directly or through other objects).")
+        token = _save_depth.set(depth + 1)
+        try:
+            return await self._process_save_chunk_inner(object_name, chunk, context, tx_id)
+        finally:
+            _save_depth.reset(token)
+
+    @staticmethod
+    def _sanitize_incoming_payload(object_name: str, blueprint, payload: Dict[str, Any]) -> None:
+        """
+        Input hygiene on the CLIENT-SUPPLIED keys (runs before the stored record is merged in):
+        * keys the object does not declare are refused (they would bypass every type/security check and
+          resurface, wrongly typed, if a field of that name is created later);
+        * a blank string in a non-text field means "no value": it is stored as null, not as "".
+        """
+        unknown = sorted(str(k) for k in payload if k not in blueprint.fields)
+        if unknown:
+            raise ValueError(f"Unknown field(s) on '{object_name}': {', '.join(unknown[:5])}"
+                             f"{' (+%d more)' % (len(unknown) - 5) if len(unknown) > 5 else ''}.")
+        for fname, fdef in blueprint.fields.items():
+            v = payload.get(fname)
+            if isinstance(v, str) and v.strip() == "" and fdef.data_type.value != "STRING":
+                payload[fname] = None
+
+    async def _process_save_chunk_inner(
+        self,
+        object_name: str,
+        chunk: List[Dict[str, Any]],
+        context: RequestContext,
+        tx_id: str
+    ) -> List[SaveResult]:
         results = []
 
         # # Stage 1: Object-Level Security Check
@@ -188,6 +233,10 @@ class ActionPipelineOrchestrator:
             # # Stage 1.5: Enterprise Dual-ID Generation
             record_id = await self.id_generator.generate(object_name, payload)
 
+            # Each record is atomic on its own: if any later stage (validation, a flow, a rollup...) fails, everything
+            # this record already wrote - including its audit entry - is undone, so a record reported as failed
+            # is never left half-saved in the transaction that other records go on to commit.
+            savepoint = await self.db.savepoint(tx_id)
             try:
                 # # Fetch existing base record
                 existing_record = await self.db.db_adapter.get_record_by_id(object_name, record_id, context.user.tenant_id, tx_id=tx_id)
@@ -227,6 +276,9 @@ class ActionPipelineOrchestrator:
                     for _fname, _fdef in blueprint.fields.items():
                         if _fdef.data_type.value == 'ROLLUP_SUMMARY':
                             payload.pop(_fname, None)
+
+                # --- INPUT HYGIENE (client keys only; must run before hydration merges the stored record in) ---
+                self._sanitize_incoming_payload(object_name, blueprint, payload)
 
                 # --- NEW: ENTERPRISE PAYLOAD HYDRATION ---
                 # # If this is a partial update, fill in the missing fields using the existing database record
@@ -330,8 +382,12 @@ class ActionPipelineOrchestrator:
                     # Elevate the context to SYSTEM so rollups bypass user validation blocks
                     cascade_context = context.switch_mode('SYSTEM')
 
-                    # Send it back through the pipeline chunk processor
-                    await self._process_save_chunk(object_name, [payload], cascade_context, tx_id)
+                    # Send it back through the pipeline chunk processor. A failed parent update must fail the
+                    # child's save too (its savepoint is rolled back) - never leave parent and child disagreeing.
+                    parent_results = await self._process_save_chunk(object_name, [payload], cascade_context, tx_id)
+                    failed = [r for r in parent_results if not r.success]
+                    if failed:
+                        raise RuntimeError(f"Updating rollup on '{object_name}' failed: {'; '.join(failed[0].errors)[:300]}")
 
                 # # NEW Stage 7.25: Execute Materialized Rollup Summaries
                 await self.rollup_engine.execute(
@@ -340,7 +396,8 @@ class ActionPipelineOrchestrator:
                     tenant_id=context.user.tenant_id,
                     user_id=context.user.user_id,
                     tx_id=tx_id,
-                    physical_save_fn=recursive_parent_save
+                    physical_save_fn=recursive_parent_save,
+                    previous_payloads=[existing_record] if existing_record else None
                 )
 
                 # Stage 7.5: Execute Flows AFTER Physical Save (Cross-Object DML)
@@ -359,11 +416,22 @@ class ActionPipelineOrchestrator:
                 # Stage 8: After Save Hooks
                 self.hooks.broadcast("AFTER_SAVE", object_name, payload)
 
+                await self.db.release_savepoint(tx_id, savepoint)
                 results.append(SaveResult(record_id=record_id, success=True))
 
             except Exception as e:
-                print(f"[Pipeline Error] Record '{record_id}' save failed: {str(e)}")
-                results.append(SaveResult(record_id=record_id, success=False, errors=[str(e)]))
+                print(f"[Pipeline Error] Record '{record_id}' save failed: {str(e)[:300]}")
+                try:
+                    await self.db.rollback_to_savepoint(tx_id, savepoint)
+                except Exception as rb_err:       # connection lost: the outer transaction rollback will clean up
+                    print(f"[Pipeline Warning] savepoint rollback failed: {rb_err}")
+                msg = str(e)
+                if "Maximum nested save depth" in msg:
+                    # Every level of a loop wraps the previous error in another "Flow failed ...: [...]"; keep just the cause.
+                    m = re.search(r"Maximum nested save depth \(\d+\) exceeded while saving '[^']{1,80}'", msg)
+                    msg = ("Flow or rollup loop detected - " + (m.group(0) if m else "maximum nested save depth exceeded")
+                           + ": a flow or rollup is re-triggering itself.")
+                results.append(SaveResult(record_id=record_id, success=False, errors=[msg]))
 
         return results
 
@@ -387,11 +455,26 @@ class ActionPipelineOrchestrator:
                     if not await self.security_core.has_record_access(context.user.user_id, object_name, record_id, 'EDIT'):
                         raise PermissionError(f"User '{context.user.user_id}' lacks access to delete record '{record_id}'")
 
+                # Remember the record: its parents' rollups must be recomputed once it is gone.
+                doomed = await self.db.db_adapter.get_record_by_id(object_name, record_id, context.user.tenant_id, tx_id=tx_id)
+
                 await self.cascade_engine.process_cascades(
                     object_name, record_id, context, tx_id, self.db.physical_save, self.db.physical_delete
                 )
 
                 await self.db.physical_delete(tx_id, context.user.tenant_id, context.user.user_id, object_name, record_id)
+
+                if doomed:
+                    async def parent_save(tx_id, tenant_id, actor_id, object_name, payload):
+                        res = await self._process_save_chunk(object_name, [payload], context.switch_mode('SYSTEM'), tx_id)
+                        failed = [r for r in res if not r.success]
+                        if failed:
+                            raise RuntimeError(f"Updating rollup on '{object_name}' failed: {'; '.join(failed[0].errors)[:300]}")
+
+                    await self.rollup_engine.execute(
+                        child_object_name=object_name, child_payloads=[doomed],
+                        tenant_id=context.user.tenant_id, user_id=context.user.user_id,
+                        tx_id=tx_id, physical_save_fn=parent_save)
                 results.append(DeleteResult(record_id=record_id, success=True))
 
             await self.db.commit(tx_id)

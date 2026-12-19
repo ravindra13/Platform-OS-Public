@@ -129,7 +129,7 @@ def sanitize_message(text: Any, *, what: str = "message", max_len: int = 300) ->
 
 
 def sanitize_identifier(name: Any, *, what: str, pattern: "re.Pattern") -> str:
-    if not isinstance(name, str) or not pattern.match(name):
+    if not isinstance(name, str) or not pattern.fullmatch(name):
         raise ExpressionError(f"Invalid {what} {name!r}: use letters, digits and underscores, starting with a letter.")
     return name
 
@@ -207,7 +207,7 @@ class _Validator:
         raise ExpressionError(f"{self.kind}: {msg}")
 
     def _ident(self, name: str):
-        if not _IDENT_RE.match(name):
+        if not _IDENT_RE.fullmatch(name):
             self._fail(f"'{name}' is not a valid field name (names cannot start with '__').")
 
     def visit(self, node: ast.AST, depth: int) -> None:

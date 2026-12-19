@@ -44,6 +44,7 @@ class FlowDefinitionSchema(BaseModel):
     target_object: str
     trigger_event: str
     execution_phase: str = "BEFORE_SAVE"
+    active: bool = True
     variables: List[FlowVariableSchema] = []
     steps: List[FlowStepSchema]
 
@@ -95,7 +96,7 @@ async def save_flow_definition(
         execution_phase=flow_req.execution_phase,
         variables=variables,
         steps=steps,
-        active=True
+        active=flow_req.active
     )
 
     try:
@@ -104,6 +105,24 @@ async def save_flow_definition(
         return {"status": "Success", "message": f"Successfully deployed flow '{flow_req.flow_id}'"}
     except Exception as err:
         raise HTTPException(status_code=400, detail=str(err))
+
+
+@router.delete("/flows/{object_name}/{flow_id}")
+async def delete_flow_definition(
+    object_name: str,
+    flow_id: str,
+    x_tenant_id: str = Header(...),
+    x_user_id: str = Header(...),
+    x_execution_mode: str = Header("USER"),
+    _: None = Depends(require_system_caller)
+):
+    if x_execution_mode != 'SYSTEM':
+        raise HTTPException(status_code=403, detail="Only SYSTEM / Admin mode can delete flow definitions.")
+    try:
+        await services.schema_engine.delete_flow(object_name, flow_id)
+        return {"status": "Success", "message": f"Flow '{flow_id}' deleted from '{object_name}'."}
+    except ValueError as err:
+        raise HTTPException(status_code=404 if "not found" in str(err) or "does not exist" in str(err) else 400, detail=str(err))
 
 
 @router.get("/flows/{object_name}")

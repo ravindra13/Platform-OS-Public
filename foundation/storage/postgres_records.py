@@ -225,7 +225,10 @@ class PostgresRecordsMixin:
             if not target_field:
                 raise ValueError(f"Rollup operation {operation} requires a target_field.")
             params.append(target_field)
-            select_clause = f"SELECT {operation}((payload->>$5::text)::numeric)"
+            # Only JSON numbers take part: a blank / text value in a child must never abort the parent's rollup
+            # with a database cast error.
+            select_clause = (f"SELECT {operation}(CASE WHEN jsonb_typeof(payload->$5::text) = 'number' "
+                             f"THEN (payload->>$5::text)::numeric END)")
         else:
             raise ValueError(f"Unsupported rollup operation: {operation}")
 
@@ -239,6 +242,33 @@ class PostgresRecordsMixin:
                 result = await c.fetchval(query, *params)
 
         return float(result) if result is not None else 0.0
+
+    async def lock_record(self, object_name: str, record_id: str, tenant_id: str, tx_id: Optional[str] = None) -> None:
+        """Row lock (SELECT ... FOR UPDATE): serialises concurrent rollup recomputations of the same parent."""
+        tenant_id = require_tenant(tenant_id)
+        query = "SELECT 1 FROM erp_records WHERE tenant_id = $1 AND object_name = $2 AND id = $3 FOR UPDATE;"
+        conn = self.active_transactions.get(tx_id) if tx_id else None
+        if conn:
+            await conn.fetchval(query, tenant_id, object_name, record_id)
+
+    async def list_child_records(self, tenant_id: str, child_object: str, parent_field_name: str, parent_id: str,
+                                 tx_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Every child payload of one parent (used by filtered rollups, which are evaluated per row)."""
+        tenant_id = require_tenant(tenant_id)
+        query = ("SELECT payload FROM erp_records WHERE tenant_id = $1 AND object_name = $2 "
+                 "AND payload->>$3::text = $4::text;")
+        args = (tenant_id, child_object, parent_field_name, str(parent_id))
+        conn = self.active_transactions.get(tx_id) if tx_id else None
+        if conn:
+            rows = await conn.fetch(query, *args)
+        else:
+            async with self.pool.acquire() as c:
+                rows = await c.fetch(query, *args)
+        out = []
+        for r in rows:
+            p = r["payload"]
+            out.append(json.loads(p) if isinstance(p, str) else dict(p))
+        return out
 
     async def insert_ledger_entry(self, entry: 'LedgerEntry', tx_id: Optional[str] = None) -> None:
         """Persists an audit ledger entry to Postgres."""

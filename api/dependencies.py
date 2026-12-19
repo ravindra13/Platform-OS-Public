@@ -28,6 +28,7 @@ from runtime.context.context_models import RequestContext
 from foundation.storage.postgres_adapter import PostgresDatabaseAdapter
 from foundation.metadata.metadata_repository import MetadataRepository
 from foundation.metadata.metadata_schema_engine import MetadataSchemaEngine
+from foundation.flow.function_registry import FunctionRegistry
 from foundation.metadata.relationship_mapper import RelationshipGraphMapper
 from foundation.security.security_repository import SecurityRepository
 from foundation.security.security_policy_core import SecurityPolicyCore
@@ -129,7 +130,11 @@ async def initialize_core_services(dsn: str) -> None:
     services.meta_repo = MetadataRepository(db_adapter=services.db_driver)
 
     services.graph_mapper = RelationshipGraphMapper()
-    services.schema_engine = MetadataSchemaEngine(repository=services.meta_repo, graph_mapper=services.graph_mapper)
+    services.schema_engine = MetadataSchemaEngine(
+        repository=services.meta_repo, graph_mapper=services.graph_mapper,
+        # The composition root knows both packages: hand the engine the registry's names (lazily - plugins register late).
+        flow_function_names=lambda: [a["action_name"] for a in FunctionRegistry.get_available_actions()],
+    )
     
     # --- ADD THIS LINE ---
     await services.schema_engine.bootstrap_relationships()

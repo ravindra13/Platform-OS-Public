@@ -30,13 +30,46 @@ MAX_FLOW_STEPS = 500
 
 # ---- names ----------------------------------------------------------------
 def check_object_name(name: Any) -> str:
-    return sanitize_identifier(name, what="object name", pattern=NAME_RE)
+    name = sanitize_identifier(name, what="object name", pattern=NAME_RE)
+    if keyword.iskeyword(name):
+        raise ExpressionError(f"'{name}' is a reserved word and cannot be used as an object name.")
+    return name
+
+
+MAX_LABEL_LENGTH = 120
+
+
+def sanitize_label(label: Any, *, what: str = "label") -> str:
+    """Labels are shown in navigation and headers: single line, no HTML, 1-120 characters."""
+    if not isinstance(label, str):
+        raise ExpressionError(f"The {what} must be text.")
+    clean = sanitize_message(label, what=what)          # trims, single line, no HTML tags, no control characters
+    if len(clean) > MAX_LABEL_LENGTH:
+        raise ExpressionError(f"The {what} is too long ({len(clean)} > {MAX_LABEL_LENGTH} characters).")
+    return clean
+
+
+def find_case_collision(name: str, existing) -> Optional[str]:
+    """An existing name that differs from ``name`` only by letter case (or None)."""
+    lowered = name.lower()
+    for other in existing:
+        if other != name and other.lower() == lowered:
+            return other
+    return None
+
+
+# Names that mean something inside formulas / flows: a field called ``Record`` or ``UPPER`` would be ambiguous.
+RESERVED_FIELD_NAMES = frozenset({
+    "Record", "Prior", "UPPER", "LOWER", "CONTAINS", "BEGINS_WITH", "IF", "NOW", "TODAY", "IS_NULL",
+})
 
 
 def check_field_name(name: Any) -> str:
     name = sanitize_identifier(name, what="field name", pattern=NAME_RE)
     if keyword.iskeyword(name):
         raise ExpressionError(f"'{name}' is a reserved word and cannot be used as a field name.")
+    if name in RESERVED_FIELD_NAMES:
+        raise ExpressionError(f"'{name}' is reserved by the formula/flow language and cannot be used as a field name.")
     return name
 
 

@@ -68,3 +68,21 @@ async def update_validation_rule(
         raise HTTPException(status_code=404, detail=str(err))
     except Exception as err:
         raise HTTPException(status_code=400, detail=str(err))
+
+
+@router.delete("/schema/{object_name}/validation-rule/{rule_id}")
+async def delete_validation_rule(
+    object_name: str,
+    rule_id: str,
+    x_tenant_id: str = Header(...),
+    x_user_id: str = Header(...),
+    x_execution_mode: str = Header("USER"),
+    _: None = Depends(require_system_caller)
+):
+    if x_execution_mode != 'SYSTEM':
+        raise HTTPException(status_code=403, detail="Only SYSTEM / Admin mode can delete rules.")
+    try:
+        await services.schema_engine.delete_validation_rule(object_name, rule_id)
+        return {"status": "Success", "message": f"Rule '{rule_id}' deleted from '{object_name}'."}
+    except ValueError as err:
+        raise HTTPException(status_code=404 if "not found" in str(err) or "does not exist" in str(err) else 400, detail=str(err))
