@@ -151,6 +151,10 @@ class FieldCreationRequest(BaseModel):
     expression: Optional[str] = None
     return_type: Optional[str] = None      # NUMBER / CURRENCY / BOOLEAN / DATE ...; the result is checked against it
 
+    # # CURRENCY / NUMBER / PERCENT / FORMULA: decimal places (CURRENCY defaults to 2) and the currency
+    decimals: Optional[int] = None
+    currency_code: Optional[str] = None    # CURRENCY only: ISO 4217, e.g. INR (information; there is no conversion)
+
     # # ROLLUP_SUMMARY fields
     child_object: Optional[str] = None
     relationship_field: Optional[str] = None
@@ -195,7 +199,11 @@ async def add_object_field(
         elif field_type_enum == FieldType.FORMULA:
             if not req.expression:
                 raise ValueError("expression is required for FORMULA fields.")
-            config = FormulaConfig(expression=req.expression, **({"return_type": req.return_type} if req.return_type else {}))
+            config = FormulaConfig(expression=req.expression, **({"return_type": req.return_type} if req.return_type else {}),
+                                   **({"decimals": req.decimals} if req.decimals is not None else {}))
+        elif field_type_enum in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+            settings = {k: v for k, v in (("decimals", req.decimals), ("currency_code", req.currency_code)) if v is not None}
+            config = settings or None
 
         elif field_type_enum == FieldType.ROLLUP_SUMMARY:
             if not req.child_object or not req.relationship_field or not req.operation:

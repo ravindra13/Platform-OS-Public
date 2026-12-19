@@ -55,6 +55,9 @@ async def _deploy_manifest_body(app_data: Dict[str, Any]) -> Dict[str, Any]:
             config = None
             if field_type == FieldType.PICKLIST:
                 config = PicklistConfig(allowed_values=field.get("allowed_values", []))
+            elif field_type in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+                settings = {k: field[k] for k in ("decimals", "currency_code") if field.get(k) is not None}
+                config = settings or None
 
             field_def = FieldDefinition(field_name=field_name, data_type=field_type, required=field.get("required", False), config=config)
             
@@ -115,7 +118,8 @@ async def _deploy_manifest_body(app_data: Dict[str, Any]) -> Dict[str, Any]:
                 target_field=field.get("target_field"),
                 filter_expression=field.get("filter_expression")
             )
-        return FormulaConfig(expression=field.get("expression", ""), return_type=field.get("return_type", "STRING"))
+        extra = {"decimals": field["decimals"]} if field.get("decimals") is not None else {}
+        return FormulaConfig(expression=field.get("expression", ""), return_type=field.get("return_type", "STRING"), **extra)
 
     while pending:
         still_pending, reasons = [], {}
@@ -267,7 +271,15 @@ async def validate_manifest(app_data: Any) -> List[str]:
                 if ft == FieldType.PICKLIST:
                     sanitize_picklist_config({"allowed_values": f.get("allowed_values")})
                 elif ft == FieldType.FORMULA:
-                    sanitize_formula_config({"expression": f.get("expression", ""), "return_type": f.get("return_type")})
+                    sanitize_formula_config({"expression": f.get("expression", ""), "return_type": f.get("return_type"),
+                                             "decimals": f.get("decimals")})
+                elif ft in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+                    from foundation.core import money
+                    settings = {k: f[k] for k in ("decimals", "currency_code") if f.get(k) is not None}
+                    try:
+                        money.check_money_config(ft.name, settings or None)
+                    except ValueError as exc:
+                        problems.append(f"{where}: {exc}")
                 elif ft == FieldType.REFERENCE:
                     tgt = f.get("target_object")
                     if tgt not in names:

@@ -398,6 +398,13 @@ class MetadataSchemaEngine:
         if data_type == FieldType.PICKLIST:
             return sanitize_picklist_config(config)
 
+        if data_type in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+            from foundation.core import money
+            try:
+                return money.check_money_config(data_type.name, config)
+            except ValueError as exc:
+                raise ExpressionError(str(exc))
+
         if data_type == FieldType.REFERENCE:
             if not isinstance(config, ReferenceConfig):
                 raise ExpressionError("A REFERENCE field needs a target object.")

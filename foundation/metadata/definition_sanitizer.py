@@ -59,9 +59,12 @@ def find_case_collision(name: str, existing) -> Optional[str]:
 
 
 # Names that mean something inside formulas / flows: a field called ``Record`` or ``UPPER`` would be ambiguous.
-RESERVED_FIELD_NAMES = frozenset({
-    "Record", "Prior", "UPPER", "LOWER", "CONTAINS", "BEGINS_WITH", "IF", "NOW", "TODAY", "IS_NULL",
-})
+def _function_names():
+    from foundation.expressions.expression_sanitizer import FUNCTION_ARITY
+    return frozenset(FUNCTION_ARITY)
+
+
+RESERVED_FIELD_NAMES = frozenset({"Record", "Prior"}) | _function_names()
 
 
 def check_field_name(name: Any) -> str:
@@ -109,6 +112,12 @@ def sanitize_formula_config(config: Any) -> Tuple[Dict[str, Any], SanitizedExpre
     s = sanitize_expression(config["expression"], kind="formula")
     out = dict(config)
     out["expression"] = s.normalized
+    if config.get("decimals") is not None:
+        from foundation.core import money
+        try:
+            out["decimals"] = money.check_money_config("NUMBER", {"decimals": config["decimals"]})["decimals"]
+        except ValueError as exc:
+            raise ExpressionError(str(exc))
     rtype = config.get("return_type")
     if rtype is not None:
         if not isinstance(rtype, str) or rtype.upper() not in FORMULA_RETURN_TYPES:

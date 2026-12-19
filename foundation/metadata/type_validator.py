@@ -14,6 +14,7 @@ from datetime import date, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from foundation.core import money
 from foundation.core.schema_types import FieldDefinition, FieldType
 
 MAX_SAFE_NUMBER = 9_007_199_254_740_991          # 2**53 - 1: exactly representable in JSON/JS clients
@@ -94,16 +95,26 @@ class FieldTypeValidator:
         cls._text(name, val, "a STRING", allow_ws_controls=True, max_len=cls.MAX_STRING_LENGTH)
 
     @classmethod
+    def _scale(cls, name: str, val: Any, f_def: FieldDefinition, label: str) -> None:
+        """A field's decimal places are a rule, not a suggestion: 0.333333 is not an amount of money."""
+        limit = money.field_decimals(f_def.data_type.name, f_def.config)
+        if limit is not None and money.places(val) > limit:
+            cls._fail(name, f"a {label} with at most {limit} decimal place{'s' if limit != 1 else ''}")
+
+    @classmethod
     def _validate_number(cls, name: str, val: Any, f_def: FieldDefinition):
         cls._number(name, val, "NUMBER")
+        cls._scale(name, val, f_def, "NUMBER")
 
     @classmethod
     def _validate_currency(cls, name: str, val: Any, f_def: FieldDefinition):
         cls._number(name, val, "CURRENCY number")
+        cls._scale(name, val, f_def, "CURRENCY amount")
 
     @classmethod
     def _validate_percent(cls, name: str, val: Any, f_def: FieldDefinition):
         cls._number(name, val, "PERCENT number")
+        cls._scale(name, val, f_def, "PERCENT number")
 
     @classmethod
     def _validate_boolean(cls, name: str, val: Any, f_def: FieldDefinition):

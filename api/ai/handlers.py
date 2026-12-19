@@ -106,6 +106,15 @@ class AIToolHandlers:
             elif t == FieldType.FORMULA:
                 entry["expression"] = _cfg(c, "expression")
                 entry["return_type"] = _cfg(c, "return_type")
+                if _cfg(c, "decimals") is not None:
+                    entry["decimals"] = _cfg(c, "decimals")
+            elif t in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+                from foundation.core import money
+                limit = money.field_decimals(t.name, c)
+                if limit is not None:
+                    entry["decimals"] = limit
+                if _cfg(c, "currency_code"):
+                    entry["currency_code"] = _cfg(c, "currency_code")
             elif t == FieldType.REFERENCE:
                 entry.update(target_object=_cfg(c, "target_object"), relationship_type=_val(_cfg(c, "relationship_type")),
                              deletion_behavior=_val(_cfg(c, "deletion_behavior")), filter_expression=_cfg(c, "filter_expression"))
@@ -237,7 +246,11 @@ class AIToolHandlers:
             if not args.get("return_type"):
                 raise ValueError("A FORMULA field needs return_type (STRING, NUMBER, CURRENCY, DATE or BOOLEAN): "
                                  "without it the result would be stored as text.")
-            config = FormulaConfig(expression=args.get("expression", ""), return_type=args["return_type"])
+            config = FormulaConfig(expression=args.get("expression", ""), return_type=args["return_type"],
+                                   **({"decimals": args["decimals"]} if args.get("decimals") is not None else {}))
+        elif field_enum in (FieldType.CURRENCY, FieldType.NUMBER, FieldType.PERCENT):
+            settings = {k: args[k] for k in ("decimals", "currency_code") if args.get(k) is not None}
+            config = settings or None
         elif field_enum == FieldType.ROLLUP_SUMMARY:
             config = RollupConfig(
                 child_object=args.get("child_object"), relationship_field=args.get("relationship_field"),
